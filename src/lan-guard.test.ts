@@ -17,7 +17,7 @@ describe("LAN access guards", () => {
   });
 
   it("exposes only the POS routes over the LAN", () => {
-    ["/ping", "/local/auth", "/local/pos/menu", "/local/pos/order/create", "/local/print/reprint"].forEach((u) =>
+    ["/ping", "/local/auth", "/local/pos/menu", "/local/pos/order/create", "/local/print/reprint", "/local/print/kot"].forEach((u) =>
       expect(isLanRouteAllowed(u)).toBe(true)
     );
     // Pairing, the mirror, the sync outbox and the unauthenticated device routes

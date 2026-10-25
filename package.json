@@ -1,7 +1,7 @@
 {
   "name": "kliovo-print-agent",
   "version": "2.15.1",
-  "description": "Kliovo thermal print agent — routes ESC/POS jobs to local printers",
+  "description": "Kliovo thermal print agent \u2014 routes ESC/POS jobs to local printers",
   "main": "dist/main.js",
   "author": "Kliovo",
   "license": "UNLICENSED",
@@ -26,7 +26,8 @@
     "electron-log": "^5.1.7",
     "electron-updater": "^6.3.9",
     "pngjs": "^7.0.0",
-    "zkteco-js": "^1.7.2"
+    "zkteco-js": "^1.7.2",
+    "@napi-rs/canvas": "1.0.3"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.0.4",

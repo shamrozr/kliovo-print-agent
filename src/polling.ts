@@ -8,6 +8,7 @@ import { authorizeHeldDelivery } from "./held-validation";
 import { recordResult } from "./health";
 import { logger } from "./logger";
 import {
+  deliveryClaimHeaders, deliveryClaimBody, rememberDeliveryClaim,
   hasPrinted,
   beginSendAttempt, clearSendAttempt, pendingUncertainSends, uncertainSend,
   isLedgerReady,
@@ -193,8 +194,9 @@ async function ackJob(
         // every job in Dine read "printing" whether it printed or vanished.
         Authorization: `Bearer ${agentKey}`,
         "X-Agent-Version": app.getVersion(),
+        ...deliveryClaimHeaders(),
       },
-      body:   JSON.stringify({ action: "ack" }),
+      body:   JSON.stringify({ action: "ack", ...deliveryClaimBody(printJobId) }),
       signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
@@ -233,7 +235,8 @@ async function nackJob(
   serverUrl: string,
   printJobId: string,
   agentKey: string,
-  error: unknown
+  error: unknown,
+  writeStarted?: boolean
 ): Promise<void> {
   try {
     const res = await fetch(`${serverUrl}/api/print/${printJobId}`, {
@@ -242,8 +245,9 @@ async function nackJob(
         "Content-Type": "application/json",
         Authorization: `Bearer ${agentKey}`,
         "X-Agent-Version": app.getVersion(),
+        ...deliveryClaimHeaders(),
       },
-      body:   JSON.stringify({ action: "nack", error: String(error).slice(0, 500) }),
+      body:   JSON.stringify({ action: "nack", error: String(error).slice(0, 500), ...(typeof writeStarted === "boolean" ? { writeStarted } : {}), ...deliveryClaimBody(printJobId) }),
       signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
@@ -282,8 +286,9 @@ function reportHeld(
       "Content-Type": "application/json",
       Authorization: `Bearer ${agentKey}`,
       "X-Agent-Version": app.getVersion(),
+      ...deliveryClaimHeaders(),
     },
-    body:   JSON.stringify({ action: "hold", error: error.slice(0, 500), holdMs }),
+    body:   JSON.stringify({ action: "hold", error: error.slice(0, 500), holdMs, writeStarted: false, ...deliveryClaimBody(printJobId) }),
     signal: AbortSignal.timeout(8_000),
   })
     .then((res) => {
@@ -311,9 +316,12 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
       // shows the agent as connected even when the browser can't reach the local
       // bridge (e.g. the web runs on a different device than the agent).
       "X-Agent-Version": app.getVersion(),
+      ...deliveryClaimHeaders(),
       // Opt into the server-side long-poll hold (see EXTENDED_WAIT_SECONDS).
       "X-Agent-Wait": String(EXTENDED_WAIT_SECONDS),
+      "X-Agent-Held-Validation": "1",
       ...dedupHeader(),
+      ...deliveryClaimHeaders(),
       // Tells the server this agent emits its own drawer kick from the
       // operator-verified pin/pulse below, so the server must NOT prepend one
       // of its own. Exactly one side emits.
@@ -335,7 +343,7 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
   // is retried rather than silently considered reported.
   reportedDrawer.set(printer.printerId, drawerFingerprint(printer));
 
-  const { printJobId, bytesBase64, openDrawer, printHoldMs } = (await res.json()) as {
+  const { printJobId, bytesBase64, openDrawer, printHoldMs, deliveryClaimToken, deliveryOwnerId } = (await res.json()) as {
     printJobId:  string;
     bytesBase64: string;
     /** Cash changed hands — kick the drawer as this job goes out. Absent on
@@ -343,7 +351,12 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
     openDrawer?: boolean;
     /** Tenant's unreachable-printer hold window; null = agent decides. Absent on older servers. */
     printHoldMs?: number | null;
+    deliveryClaimToken?: string; deliveryOwnerId?: string;
   };
+  if (!rememberDeliveryClaim(printJobId, deliveryClaimToken, deliveryOwnerId)) {
+    logger.warn("[poll] claim evidence could not be persisted; delivery paused");
+    return;
+  }
   readHoldHint(printer.printerId, printHoldMs);
 
   // Redelivery of something we are still retrying locally (the server's
@@ -404,7 +417,9 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
       // instead of hiding the outage behind three quick attempts (~7s).
       await sendQueuedNetwork(printer, printJobId, bytes);
     } else {
-      await deliverToPrinter(printer, bytes);
+      if (!beginSendAttempt(printJobId, printer.printerId, printer.agentKey)) throw new Error("Print ledger unavailable; delivery paused");
+      activeSends.add(printJobId);
+      try { await deliverToPrinter(printer, bytes); } finally { activeSends.delete(printJobId); }
     }
   } catch (e) {
     const msg = (e as Error).message;
@@ -426,7 +441,7 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
     // block every newer ticket to this printer for as long as it's down.
     // NACKing fails the job server-side and frees the printer to move on.
     recordResult({ printerId: printer.printerId, printerName: printer.name, kind: "queued", ok: false, error: msg });
-    await nackJob(serverUrl, printJobId, printer.agentKey, msg);
+    await nackJob(serverUrl, printJobId, printer.agentKey, msg, !(e instanceof RetryableSendError));
     logger.warn(`[poll] delivery failed for ${printJobId} on ${printer.printerId}: ${msg} — nacked (parked)`);
     return;
   }

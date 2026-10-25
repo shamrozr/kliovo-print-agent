@@ -1,0 +1,121 @@
+[
+  {
+    "version": "1.7.1",
+    "tag": "v1.7.1",
+    "commit": "b714089fe8efc037e595cce7315c931de37964db",
+    "pollingSha256": "a36f67032b6015e420559f43ce40e4358310f03002221083ba10f5a758d52a82",
+    "hasLedger": false,
+    "authenticatedAck": false,
+    "nack": false,
+    "localHold": false
+  },
+  {
+    "version": "2.2.0",
+    "tag": "v2.2.0",
+    "commit": "1c97f97192c77b9b5391cc23801c6749171f4bf4",
+    "pollingSha256": "a36f67032b6015e420559f43ce40e4358310f03002221083ba10f5a758d52a82",
+    "hasLedger": false,
+    "authenticatedAck": false,
+    "nack": false,
+    "localHold": false
+  },
+  {
+    "version": "2.6.0",
+    "tag": "v2.6.0",
+    "commit": "c31fdf8a10c1daae9fcc154a5c6a55a362240fea",
+    "pollingSha256": "fa4f6f8ac36cd0472dd4063d3ef039e94507efd2c1aaca3cb574af030ab72a38",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": false,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.9.2",
+    "tag": "v2.9.2",
+    "commit": "0f08f47039197dcb5678da504c869508ef8d2097",
+    "pollingSha256": "77040a587674d0ac45dd3e7debd3e84a4f7ab88497ae908b0dc7c66f7435cbca",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.9.7",
+    "tag": "v2.9.7",
+    "commit": "9df6ac06852d59a15b03c42457afd1b5659667f6",
+    "pollingSha256": "77040a587674d0ac45dd3e7debd3e84a4f7ab88497ae908b0dc7c66f7435cbca",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.9.10",
+    "tag": "v2.9.10",
+    "commit": "1e762cd7b72f946253179aae05bc69df8ce500eb",
+    "pollingSha256": "f1b9c40d569cb03655e271eb97634537b7cb00d462535e3ca9174080e375834c",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.10.0",
+    "tag": "v2.10.0",
+    "commit": "f7cfc3572cadd132976679bc03299be9fdb40ddc",
+    "pollingSha256": "255e867a85f3fdbd37ec8dc7c5b94845e8dc5c94a0ef9ec1291379d199d18df0",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.11.0",
+    "tag": "v2.11.0",
+    "commit": "9e29a2ba8081bb403ccd4905a6175a7653289369",
+    "pollingSha256": "255e867a85f3fdbd37ec8dc7c5b94845e8dc5c94a0ef9ec1291379d199d18df0",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.11.4",
+    "tag": "v2.11.4",
+    "commit": "21912ef0cb65c7d869d02279575423b3c56779a1",
+    "pollingSha256": "255e867a85f3fdbd37ec8dc7c5b94845e8dc5c94a0ef9ec1291379d199d18df0",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": false,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.13.0",
+    "tag": "v2.13.0",
+    "commit": "e80d9e9025b60a84fa160ea1b9bed1139205c9bb",
+    "pollingSha256": "4d8be51aa16de8486494ce7961ab59251efc2edfc6ca99eec48604022088e524",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": true,
+    "ledgerSha256": "c154af19e400fe817fb154f158ab7ea0885889a1a9dfef47d3e0514e72d3f3de"
+  },
+  {
+    "version": "2.15.1",
+    "tag": "v2.15.1",
+    "commit": "f119955b61b4a7df0ffb6e8a065218e18087c6aa",
+    "pollingSha256": "a998953f8146b1a8a3090be335f10157ece5a836dab36aa5a50390a48206a803",
+    "ledgerSha256": "91d028eac9160ea700291e815b277ee5202cff4e3d0dd1aaee9d358f841fa64c",
+    "hasLedger": true,
+    "authenticatedAck": true,
+    "nack": true,
+    "localHold": true
+  }
+]

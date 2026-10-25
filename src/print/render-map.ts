@@ -20,6 +20,8 @@ export interface OrderRow {
   reference?: string;
   status?: string;
   source?: string;
+  origin?: string;
+  terminal_id?: string | null;
   table_id?: string | null;
   guest_name?: string | null;
   guest_phone?: string | null;
@@ -47,6 +49,10 @@ export interface ItemRow {
   /** Frozen Ticket Router plan (JSON) — see store/kot-routing.ts. */
   station_ids?: string | null;
   kot_routing?: string | null;
+  brand_id?: string | null;
+  combo_id?: string | null;
+  fired_at?: number | null;
+  kitchen_status?: string;
 }
 
 export interface StationRow {

@@ -152,6 +152,11 @@ CREATE TABLE IF NOT EXISTS combo_group_items (
   upcharge       REAL DEFAULT 0
 );
 
+-- Exact cloud order policy principal; separate for compatibility with older mirrors.
+CREATE TABLE IF NOT EXISTS order_kot_context (
+ order_id TEXT PRIMARY KEY, creator_user_id TEXT, assigned_staff_id TEXT, terminal_id TEXT, category TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS orders (
   id                    TEXT PRIMARY KEY,
   reference             TEXT,

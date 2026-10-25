@@ -133,7 +133,11 @@ export function prune(now: number = Date.now()): {
   const run = d.transaction(() => {
     const prunable =
       "((origin = 'online' AND created_at < @cutoff) OR (origin = 'offline' AND synced_at IS NOT NULL))";
-    const orders = d.prepare(`DELETE FROM orders WHERE ${prunable}`).run({ cutoff });
+    // Cooking evidence and frozen handoffs outlive the ordinary mirror TTL.
+    // Retain their parent rows until an explicit reviewed archive exists.
+    const protectedTables=["kot_local_owners","kot_sync_frames"].filter(table=>d.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
+    const retained=protectedTables.map(table=>` AND NOT EXISTS (SELECT 1 FROM ${table} k WHERE k.order_id=orders.id)`).join("");
+    const orders = d.prepare(`DELETE FROM orders WHERE ${prunable}${retained}`).run({ cutoff });
     const shifts = d.prepare(`DELETE FROM shifts WHERE ${prunable}`).run({ cutoff });
     // Outbox entries are pruned only once synced.
     const changeLog = d.prepare(`DELETE FROM change_log WHERE synced_at IS NOT NULL`).run();

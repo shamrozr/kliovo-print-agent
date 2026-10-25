@@ -29,3 +29,12 @@ export function pruneAppliedMutations(olderThanMs: number, now: number = Date.no
     .run(now - olderThanMs);
   return info.changes;
 }
+
+/** Order mutation and its receipt commit together; replay still redrives canonical printing. */
+export function applyIdempotentOrderMutation<T extends {id:string}>(key:string|null, write:()=>T, read:(id:string)=>any): {order:T;idempotent:boolean} {
+ return getStore().transaction(()=>{
+  const prior=key ? getAppliedOrderId(key) : null;
+  if(prior) return {order:read(prior) as T,idempotent:true};
+  const order=write();if(key)recordApplied(key,order.id);return {order,idempotent:false};
+ })();
+}

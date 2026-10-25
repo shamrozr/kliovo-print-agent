@@ -17,13 +17,14 @@
  */
 export interface PushableOrder {
   orderId: string;
-  payload: { offlineRef: string };
+  payload: { offlineRef: string; localOrderId?: string; kotEvidence?: { frameId?: string; contentHash?: string } };
 }
 
 export interface PushResponseBody {
   accepted?: number;
   enabled?: boolean;
   retry?: string[];
+  acceptedEvidenceFrames?: Array<{ localOrderId: string; frameId: string; contentHash: string; imported: boolean; complete: boolean }>;
 }
 
 /**
@@ -36,6 +37,15 @@ export function planPushSettlement<T extends PushableOrder>(
   body: PushResponseBody | null
 ): { settled: T[]; retry: T[] } {
   const refs = new Set(Array.isArray(body?.retry) ? body!.retry! : []);
+  // A legacy 200 or staged receipt never transfers KOT ownership. Only an
+  // exact imported frame ACK can settle a protocol-1 local order.
+  for (const item of pushed) {
+    const evidence = item.payload.kotEvidence;
+    if (!evidence) continue;
+    const accepted = body?.acceptedEvidenceFrames?.some(frame => frame.localOrderId === item.payload.localOrderId &&
+      frame.frameId === evidence.frameId && frame.contentHash === evidence.contentHash && frame.imported === true && frame.complete === true);
+    if (!accepted) refs.add(item.payload.offlineRef);
+  }
   if (refs.size === 0) return { settled: pushed, retry: [] };
   const settled: T[] = [];
   const retry: T[] = [];

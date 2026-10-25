@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ db: null as unknown as DatabaseSync }));
 vi.mock("./db", () => ({ getStore: () => state.db }));
 vi.mock("../logger", () => ({ logger: { info: vi.fn(), error: vi.fn() } }));
-import { initPrintLedger, beginSendAttempt, uncertainSend, pendingUncertainSends, clearSendAttempt, markPrinted, hasPrinted, pendingAcks } from "./print-ledger";
+import { deliveryClaimHeaders, deliveryClaimBody, rememberDeliveryClaim, initPrintLedger, beginSendAttempt, uncertainSend, pendingUncertainSends, clearSendAttempt, markPrinted, hasPrinted, pendingAcks } from "./print-ledger";
 beforeEach(() => {
   state.db = new DatabaseSync(":memory:");
   state.db.exec(`CREATE TABLE printed_jobs (print_job_id TEXT PRIMARY KEY, printer_id TEXT, agent_key TEXT, printed_at INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0)`);
@@ -40,5 +40,21 @@ describe("durable send intent", () => {
   it("refuses to send if the intent cannot be persisted", () => {
     state.db.exec("DROP TABLE pending_print_sends");
     expect(beginSendAttempt("job", "printer", "secret")).toBe(false);
+  });
+});
+
+describe("durable owner and per-delivery claim compatibility", () => {
+  it("keeps a stable owner across reinitialization and claim across restart", () => {
+    const header = deliveryClaimHeaders();
+    expect(header["X-Agent-Claim"]).toBe("1");
+    expect(rememberDeliveryClaim("job", "token-1", header["X-Agent-Owner"])).toBe(true);
+    initPrintLedger();
+    expect(deliveryClaimHeaders()).toEqual(header);
+    expect(deliveryClaimBody("job")).toEqual({ deliveryClaimToken: "token-1" });
+  });
+  it("accepts an old server response without a token but refuses another owner's claim", () => {
+    expect(rememberDeliveryClaim("legacy", undefined, undefined)).toBe(true);
+    expect(deliveryClaimBody("legacy")).toEqual({});
+    expect(rememberDeliveryClaim("wrong", "token", "another-owner")).toBe(false);
   });
 });

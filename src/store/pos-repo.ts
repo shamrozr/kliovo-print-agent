@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { getStore } from "./db";
 import { getState, setState, getOwnTerminalId } from "./repo";
@@ -367,6 +368,9 @@ function recalc(orderId: string): void {
 
 // ── Order operations (each writes to the change_log outbox) ──────
 export interface CreateOrderInput {
+  /** Set by authenticated local bridge, never trusted from client JSON. */
+  creatorUserId?: string;
+
   /** @deprecated Ignored — the agent owns terminal identity (see nextOfflineRef).
    *  Kept only for backward-compat with older Aster builds that still send it. */
   terminalCode?: string;
@@ -420,7 +424,7 @@ export interface CreateOrderInput {
 
 export function createOrder(input: CreateOrderInput) {
   const d = getStore();
-  const orderId = id("o");
+  const orderId = randomUUID();
   // Identity is the agent's own configured terminal — the CREATE payload no
   // longer carries terminalCode (Aster stopped sending it).
   const { ref, terminalId } = nextOfflineRef();
@@ -449,6 +453,8 @@ export function createOrder(input: CreateOrderInput) {
     deliveryAddress: input.deliveryAddress ?? null,
     deliveryFee,
     channel: input.channel ?? null,
+    creatorUserId: input.creatorUserId ?? null,
+    kotProtocol: 1,
   };
 
   const tx = d.transaction(() => {

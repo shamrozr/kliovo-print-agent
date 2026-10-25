@@ -46,3 +46,10 @@ describe("planPushSettlement", () => {
     expect(planPushSettlement(pushed, null).settled).toHaveLength(2);
   });
 });
+
+it("never settles a signed KOT handoff from a legacy 200 or merely staged frame", () => {
+  const pushed = [{ orderId: "order", payload: { offlineRef: "OFF-1", localOrderId: "order", kotEvidence: { frameId: "frame", contentHash: "hash" } } }];
+  expect(planPushSettlement(pushed, { accepted: 1 }).retry).toEqual(pushed);
+  expect(planPushSettlement(pushed, { acceptedEvidenceFrames: [{ localOrderId: "order", frameId: "frame", contentHash: "hash", imported: false, complete: true }] }).retry).toEqual(pushed);
+  expect(planPushSettlement(pushed, { acceptedEvidenceFrames: [{ localOrderId: "order", frameId: "frame", contentHash: "hash", imported: true, complete: true }] }).settled).toEqual(pushed);
+});

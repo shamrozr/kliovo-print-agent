@@ -8,11 +8,19 @@ import { deliverToPrinter } from "../deliver";
 import { hasPrinted, markPrinted } from "../store/print-ledger";
 import { recordResult, recordFallbackRoute } from "../health";
 import { logger } from "../logger";
-import { resolveKotTargets, resolveReceiptTarget, toPrinterEntry, type ResolvedTarget } from "./router";
-import { buildKotInput, buildReceiptInput, kotJobId, receiptJobId } from "./render-map";
+import { resolveReceiptTarget, toPrinterEntry, type ResolvedTarget } from "./router";
+import { buildKotInput, buildReceiptInput, receiptJobId } from "./render-map";
 import type { ItemRow as pr_ItemRow } from "./render-map";
 import { loadReceiptLogo } from "./logo";
 import * as pr from "../store/print-repo";
+import { getKotGrants, getKotEvidence, reservedKotOrders, confirmLocalKotReceived, captureKotLocalOwner, reserveKotRound, beginKotDocumentAttempt, finishKotDocumentAttempt, readKotDocuments, seedKotBaseline, scheduleLocalKotTimer, cancelLocalKotTimer, dueLocalKotTimers, hasIssuedLocalKot, createKotRepeat, isKotHandoffReadOnly, type LocalKotDocument, type FrozenKotDestination } from "../store/kot-ledger";
+import { validateKotGrant, inspectSignedKotGrant, type KotGrant, type KotPrincipal, type KotDecision } from "../store/kot-grant";
+import { offlineKotDeviceId } from "../kot-grant-client";
+import { loadKotRenderer, hydrateKotAssets, hydrateStoredKotRequest, freezeKotRenderRequest } from "./shared-kot-engine";
+import { getOwnTerminalId } from "../store/repo";
+import { readOrderKotContext } from "../store/kot-context";
+import { assertLocalKotActor } from "../store/kot-auth";
+import { RetryableSendError } from "../tcp-sender";
 import { isKotSuppressed, stationsOnLine } from "../store/kot-plan";
 import { kickFor, tenderOpensDrawer, withDrawerKick } from "./drawer";
 
@@ -66,120 +74,180 @@ async function deliverOnce(jobId: string, target: ResolvedTarget, bytes: Buffer,
   }
 }
 
-async function fireKotsForItems(orderId: string, items: pr_ItemRow[]): Promise<void> {
-  if (items.length === 0) return;
-  const order = pr.getOrderRow(orderId);
-  if (!order) return;
+function localDeliveryOutcome(orderId: string, documentIds: string[], created: boolean): OfflineKotOutcome {
+ const docs = readKotDocuments(orderId).filter(doc => documentIds.includes(doc.id));
+ if (docs.some(doc => doc.state === "uncertain")) return { dispatched: created, outcome: "uncertain", reason: "Delivery is uncertain. Check the kitchen before taking any recovery action; ordinary Send will not resend this food.", documentIds };
+ if (docs.some(doc => doc.state === "prewrite_failed")) return { dispatched: created, outcome: "failed", reason: "Printer connection failed before sending. Select the saved failed ticket to retry; ordinary Send will not create another cooking round.", documentIds };
+ return { dispatched: created, outcome: created ? "client_acknowledged" : "nothing_new", documentIds };
+}
+
+export interface OfflineKotOutcome { dispatched: boolean; outcome: string; reason?: string; documentIds?: string[] }
+function categoryFor(order: pr_ItemRow | any): string {
+  const source = String(order.source ?? "dine_in").toLowerCase();
+  if (!["dine_in","takeaway","delivery","foodpanda","aggregator"].includes(source)) throw new Error("KOT_CATEGORY_UNSUPPORTED: this offline channel requires an exact signed category adapter");
+  return source;
+}
+function policyForOrder(order: any, action: KotPrincipal["action"], actorId?: string) {
+  let fields: Record<string, any> = {};
+  try { fields = JSON.parse(order.fields ?? "{}"); } catch { /* No fabricated identity. */ }
+  if (actorId) assertLocalKotActor(actorId);
+  const context=readOrderKotContext(order);
+  const {creatorUserId,assignedStaffId,terminalId}=context;
+  const principal: KotPrincipal = { assignedStaffId, creatorUserId, terminalId, category: context.category, action };
+  const existing = getKotEvidence(order.id);
+  const grants = existing ? getKotGrants().filter(entry => entry.grant.body.ownerEpoch === existing.ownerEpoch) : getKotGrants();
+  // A newer exact policy replaces its predecessor. Never search backward for
+  // an older ON row when the newest signed policy explicitly says OFF.
+  const cached = grants.find(entry => {
+    const body = entry.grant.body;
+    const scopeMatches = body.scope === "continued_order" ? body.orderId === order.id : order.origin === "offline";
+    return scopeMatches && body.deviceId === offlineKotDeviceId() && body.terminalId === terminalId && body.decisions?.some((row: KotPrincipal) =>
+      ["assignedStaffId","creatorUserId","terminalId"].every(key => row[key as keyof KotPrincipal] === principal[key as keyof KotPrincipal]));
+  });
+  if (!cached) throw new Error("KOT_GRANT_REQUIRED: connect to refresh signed Print Control for this cashier");
+  const grant = cached.grant as KotGrant;
+  const binding = { deviceId: offlineKotDeviceId(), terminalId, orderId: order.id, origin: order.origin ?? "online", principal };
+  inspectSignedKotGrant(grant,cached.verificationKey,binding);
+  captureKotLocalOwner(order.id,grant as unknown as Record<string,any>);
+  seedKotBaseline(grant);
+  const gate=(grant.body as any).confirmGate;
+  const marketplace=["foodpanda","aggregator"].includes(principal.category);
+  const gated=marketplace && (gate?.approvalEnabled === true || (gate?.gateChannels ?? []).includes("aggregator"));
+  const approval=(grant.body as any).approval;
+  if(fields.pendingApproval === true || (order.origin === "online" && (approval?.approved!==true || approval.orderId!==order.id)) || (gated && order.origin === "offline")) throw new Error("KOT_APPROVAL_REQUIRED: accept this external order online and cache its signed approval before issuing kitchen work");
+  const decision = validateKotGrant(grant, cached.verificationKey, binding);
+  seedKotBaseline(grant);
+  return { grant, decision, principal };
+}
+function frozenSnapshot(items: pr_ItemRow[], status: string) {
+  const parse = (value: string | null | undefined, fallback: unknown) => { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } };
+  return { schema: 1, status, comboNames: {}, items: items.map(item => ({
+    id: item.id, name: item.name, quantity: item.quantity, notes: item.notes,
+    modifiers: parse(item.modifiers, []), stationId: item.station_id ?? null,
+    stationIds: parse(item.station_ids, []), kotRouting: parse(item.kot_routing, null), brandId: item.brand_id ?? null,
+    kitchenStatus: item.kitchen_status ?? "pending", sentAt: null,
+  })) };
+}
+function buildFrozenDestinations(order: any, items: pr_ItemRow[], number: number, status: "new_order" | "added_items", grant: KotGrant, decision: KotDecision, renderer: Awaited<ReturnType<typeof loadKotRenderer>>): FrozenKotDestination[] {
+  if (items.some(item => item.combo_id)) throw new Error("KOT_COMBO_MAPPING_REQUIRED: this offline combo requires reviewed item lineage");
   const printers = pr.getResolvablePrinters();
-  const routes = pr.getEffectiveRoutes();
-  const ft = order.source || "dine_in";
-  const tableName = pr.getTableName(order.table_id ?? undefined);
+  const groups = new Map<string | null, pr_ItemRow[]>();
+  const grouping = decision.grouping ?? "per_station";
+  for (const item of items.filter(item => !isKotSuppressed(item))) {
+    const keys = grouping === "combined" ? [null] : grouping === "per_brand" ? [item.brand_id ? `brand:${item.brand_id}` : "brand:none"] : stationsOnLine(item).length ? stationsOnLine(item) : [null];
+    for (const key of keys) groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
   const { time, date } = fmtTime(order.created_at || Date.now());
-
-  // A line fans out to EVERY station on its frozen plan — its own stations plus
-  // the stations of any add-on that cuts its own line. Grouping by the single
-  // station_id (what this did before the Ticket Router) printed a two-station
-  // item once, at whichever station happened to be first.
-  //
-  // Suppressed lines are dropped here AND filtered again inside buildKotInput:
-  // the two answer different questions (how many tickets to cut vs. what goes on
-  // one), and a line that slipped past only one would print on a ticket cut for
-  // something else.
-  const byStation = new Map<string | null, pr_ItemRow[]>();
-  const stationsPerItem = new Map<string, string[]>();
-  const push = (key: string | null, it: pr_ItemRow) => {
-    const arr = byStation.get(key);
-    if (arr) arr.push(it);
-    else byStation.set(key, [it]);
-  };
-  const suppressed: pr_ItemRow[] = [];
-  for (const it of items) {
-    if (isKotSuppressed(it)) {
-      suppressed.push(it);
-      continue;
-    }
-    const stations = stationsOnLine(it);
-    stationsPerItem.set(it.id, stations);
-    // No station anywhere → the catch-all slip, which the operator's local
-    // wildcard route sends to the kitchen rather than the cashier.
-    if (stations.length === 0) push(null, it);
-    else for (const st of stations) push(st, it);
-  }
-
-  // Nothing to print is a valid outcome (a whole round of suppressed lines), and
-  // those lines must still be marked fired or every later add-item retries them.
-  if (suppressed.length > 0) {
-    logger.info(`[fire] order ${orderId}: ${suppressed.length} line(s) suppressed — no kitchen ticket by configuration`);
-    pr.markItemsFired(suppressed.map((i) => i.id));
-  }
-  if (byStation.size === 0) return;
-
-  // Per-line delivery outcome. A line at two stations is only fired once BOTH
-  // tickets hit paper — a partial fire must stay retryable so a transiently dead
-  // station printer never silently drops half the order.
-  const failedItems = new Set<string>();
-
-  let seq = Date.now();
-  for (const [stationId, stationItems] of byStation) {
-    const targets = resolveKotTargets(printers, routes, ft, stationId);
-    // Routing trace — makes "why did this KOT go to the cashier?" answerable from
-    // the log alone: shows the station, how many routes were available, the chosen
-    // printer, and whether it was a real match or the default fallback.
-    logger.info(
-      `[fire] KOT route: order=${orderId} station=${stationId ?? "∅(unrouted)"} items=${stationItems.length} ` +
-        `routes=${routes.length} → ${targets.map((t) => `${t.printer.name}${t.fallback ? "(FALLBACK)" : ""}`).join(", ") || "NONE"}`
-    );
-    if (targets.length === 0) {
-      logger.error(`[fire] order ${orderId} station ${stationId}: NO active printers — cannot print KOT`);
-      stationItems.forEach((i) => failedItems.add(i.id));
-      continue;
-    }
-    const station = stationId ? pr.getStation(stationId) : null;
-    const input = buildKotInput(order, stationItems, station, tableName, time, date, stationId);
-    // A station can end up with nothing to show when every line reaching it does
-    // so only through an add-on that another station owns. Cutting blank paper
-    // reads as a lost ticket, so skip it.
-    if (input.items.length === 0) {
-      logger.info(`[fire] order ${orderId} station ${stationId ?? "∅"}: no printable lines — skipping ticket`);
-      continue;
-    }
-    const bytes = renderJob({ kind: "kot", input }, renderContextFromPrinter(targets[0].printer));
-    const jobId = kotJobId(orderId, stationId, seq++);
-    let anyDelivered = false;
-    for (const target of targets) {
-      const ok = await deliverOnce(`${jobId}:${target.printer.printerId}`, target, bytes, `KOT ${orderId}/${stationId}`);
-      anyDelivered = anyDelivered || ok;
-    }
-    if (!anyDelivered) {
-      logger.error(`[fire] order ${orderId} station ${stationId}: KOT delivery failed on all targets — items left unfired for retry`);
-      stationItems.forEach((i) => failedItems.add(i.id));
+  const output: FrozenKotDestination[] = [];
+  for (const [scope, lines] of groups) {
+    const route = grouping === "per_brand" ? grant.body.brandRoutes?.find(row => `brand:${row.id}` === scope) : grant.body.stationRoutes?.find(row => row.id === scope);
+    const printerId = route?.defaultPrinterId ?? route?.backupPrinterId ?? decision.printerId;
+    const ids = [...new Set([printerId, ...(route?.copyPrinterIds ?? (grouping === "combined" ? decision.copyPrinterIds ?? [] : []))].filter((id): id is string => !!id))];
+    if (!ids.length) throw new Error("KOT_DESTINATION_MISSING");
+    for (const destinationId of ids) {
+      const printer = printers.find(row => row.id === destinationId && !!row.is_active);
+      if (!printer || !grant.body.printerIds.includes(destinationId)) throw new Error("KOT_DESTINATION_NOT_GRANTED");
+      const station = scope && !scope.startsWith("brand:") ? pr.getStation(scope) : null;
+      const input = buildKotInput(order, lines, station, pr.getTableName(order.table_id ?? undefined), time, date, grouping === "combined" || grouping === "per_brand" ? undefined : scope);
+      // Combined/brand selection is already frozen; renderer must not reapply
+      // station-null as an unrouted-only filter.
+      if (grouping !== "per_station") {
+        input.items = lines.map(item => ({ name: item.name ?? "Item", quantity: Number(item.quantity), notes: item.notes ?? undefined, modifiers: JSON.parse(item.modifiers ?? "[]") }));
+        input.stationName = grouping === "combined" ? "Kitchen" : scope ?? "Other";
+      }
+      if (!input.items.length) continue;
+      input.kotNumber = number; input.kotStatus = status;
+      const snapshot = frozenSnapshot(lines, status);
+      const kotScope = grouping === "combined" ? null : scope ? `kitchen_ticket:${scope}` : "kitchen_ticket:none";
+      const template = renderer.metadata.templates.find(row => row.id === decision.templateId);
+      if (!template) throw new Error("KOT_TEMPLATE_SNAPSHOT_NOT_CACHED");
+      const createdAt = new Date(order.created_at || Date.now());
+      const context = renderer.engine.assemblePrintContext({ paperWidth: printer.paper_width === 58 ? 58 : 80,
+        version: 1, isKitchenTicket: true, kotNumber: number, kotStatus: status, kotSnapshot: snapshot,
+        kotScope: renderer.engine.kotScopeForJob(kotScope ?? "kitchen_ticket"), scopeStationFallbackName: station?.name ?? "Kitchen",
+        order: { id: order.id, referenceNumber: order.reference, source: order.source, fulfillmentType: categoryFor(order),
+          createdAt, fields: JSON.parse(order.fields ?? "{}"), table: { name: pr.getTableName(order.table_id ?? undefined) },
+          covers: order.covers, orderItems: snapshot.items, orderPayments: [], paymentLines: [] },
+        identity: renderer.metadata.identity, appUrl: "", now: createdAt });
+      Object.assign(context, hydrateKotAssets(renderer.metadata, template.id, printer.paper_width === 58 ? 58 : 80));
+      const request = { kind: kotScope ?? "kitchen_ticket", template, context,
+        printer: { paperWidth: printer.paper_width ?? 80, printerMode: printer.printer_mode ?? "receipt" },
+        scope: { kotScope, kotNumber: number }, renderedAt: createdAt, timezone: renderer.metadata.identity.timezone };
+      const result = renderer.engine.renderDocument({ ...request, scriptRaster: renderer.scriptRaster });
+      if (!result.supported || result.bands?.length) throw new Error(`KOT_EXACT_RENDER_REFUSED: ${result.reason ?? "native raster incomplete"}`);
+      output.push({ printerId: destinationId, templateId: decision.templateId!, scope: kotScope, role: destinationId === printerId ? "primary" : "copy",
+        snapshot, renderInput: { sharedRender: freezeKotRenderRequest(request) }, bytesBase64: Buffer.from(result.bytes).toString("base64") });
     }
   }
-
-  const fired = items.filter((i) => stationsPerItem.has(i.id) && !failedItems.has(i.id)).map((i) => i.id);
-  if (fired.length > 0) pr.markItemsFired(fired);
+  return output;
 }
-
-export async function fireOnCreate(orderId: string): Promise<void> {
+async function deliverFrozenKot(document: LocalKotDocument): Promise<void> {
+  const attemptId = beginKotDocumentAttempt(document.id);
+  if (!attemptId) return;
+  const printer = pr.getResolvablePrinters().find(row => row.id === document.printerId && !!row.is_active);
+  if (!printer) { finishKotDocumentAttempt(document.id, attemptId, "prewrite_failed", "Printer is not active"); return; }
   try {
-    await fireKotsForItems(orderId, pr.getUnfiredItems(orderId));
-  } catch (e) {
-    logger.error(`[fire] fireOnCreate ${orderId}: ${(e as Error).message}`);
+    await deliverToPrinter(toPrinterEntry(printer), Buffer.from(document.bytesBase64, "base64"));
+    finishKotDocumentAttempt(document.id, attemptId, "client_acknowledged");
+  } catch (error) {
+    finishKotDocumentAttempt(document.id, attemptId, error instanceof RetryableSendError ? "prewrite_failed" : "uncertain", (error as Error).message);
   }
 }
-
-export async function fireOnAddItem(orderId: string, addedItemId?: string): Promise<void> {
+async function issueOfflineKot(orderId: string, action: KotPrincipal["action"], actorId?: string, timer = false): Promise<OfflineKotOutcome> {
   try {
-    const unfired = pr.getUnfiredItems(orderId);
-    // Fire ONLY the line just added — never re-fire earlier items (which would
-    // reprint the whole running order's KOT). Fall back to all-unfired only when
-    // the caller didn't tell us which item was added.
-    const items = addedItemId ? unfired.filter((i) => i.id === addedItemId) : unfired;
-    await fireKotsForItems(orderId, items);
-  } catch (e) {
-    logger.error(`[fire] fireOnAddItem ${orderId}: ${(e as Error).message}`);
-  }
+    const order = pr.getOrderRow(orderId);
+    if (!order) return { dispatched: false, outcome: "blocked", reason: "Order not found" };
+    if (["served", "completed", "cancelled", "auto_cancelled"].includes(order.status ?? "")) return { dispatched: false, outcome: "blocked", reason: "Order has left the kitchen" };
+    if (action === "addition" && !hasIssuedLocalKot(orderId)) return { dispatched: false, outcome: "waiting", reason: "The initial KOT waits for its configured first-send action" };
+    const { grant, decision, principal } = policyForOrder(order, action, actorId);
+    if (action === "addition" && decision.additionMode === "auto" && !timer) {
+      scheduleLocalKotTimer(orderId, decision.settleSeconds ?? 60, decision.maxHoldSeconds ?? 300);
+      return { dispatched: false, outcome: "waiting", reason: "Added food is waiting for its configured batch timer" };
+    }
+    if (action === "addition" && decision.additionMode === "manual") return { dispatched: false, outcome: "waiting", reason: "Added food waits for staff Send" };
+    if (isKotHandoffReadOnly(orderId)) return { dispatched: false, outcome: "blocked", reason: "Order is frozen for cloud handoff; use its cloud order after synchronization" };
+    if ((grant.body as any).addedScope === "full_order" && (grant.body as any).oncePerItem === false && hasIssuedLocalKot(orderId)) throw new Error("KOT_OFFLINE_FULL_ORDER_REVIEW_REQUIRED: explicit full-order presentation is not supported by this offline protocol");
+    const renderer = await loadKotRenderer(grant);
+    const reserved = reserveKotRound({ tenantId: grant.body.tenantId, deviceId: grant.body.deviceId, ownerEpoch: grant.body.ownerEpoch, policyGrant: grant as unknown as Record<string, any>, principal, orderId,
+      items: pr.getOrderItems(orderId), buildDestinations: (items, number, status) => buildFrozenDestinations(order, items, number, status, grant, decision, renderer) });
+    cancelLocalKotTimer(orderId);
+    await Promise.all(reserved.documents.map(deliverFrozenKot));
+    return localDeliveryOutcome(orderId, reserved.documents.map(document => document.id), reserved.created);
+  } catch (error) { return { dispatched: false, outcome: "blocked", reason: (error as Error).message }; }
 }
+export function captureOfflineKotOwnership(orderId:string) {const order=pr.getOrderRow(orderId);if(!order)return;try{policyForOrder(order,"created");}catch(error){if(!(error as Error).message.startsWith("KOT_POLICY_OFF"))throw error;}}
+export function fireOnCreate(orderId: string) { return issueOfflineKot(orderId, "created"); }
+export function fireOnAddItem(orderId: string, _addedItemId?: string) { return issueOfflineKot(orderId, "addition"); }
+export function fireStaffKot(orderId: string, actorId: string) {
+  return issueOfflineKot(orderId, hasIssuedLocalKot(orderId) ? "manual" : "first_send", actorId);
+}
+let kotTimer: ReturnType<typeof setInterval> | undefined;
+export function startOfflineKotTimers() {
+  if (kotTimer) return;
+  let running = false;
+  kotTimer = setInterval(async () => {
+    if (running) return; running = true;
+    try { await resumeReservedOfflineKotDeliveries(); for (const orderId of dueLocalKotTimers()) {
+      const outcome = await issueOfflineKot(orderId, "addition", undefined, true);
+      if (outcome.outcome !== "waiting") cancelLocalKotTimer(orderId);
+      if (outcome.outcome === "blocked") logger.warn(`[kot-timer] ${orderId}: ${outcome.reason}`);
+    } } finally { running = false; }
+  }, 1000);
+}
+export async function resumeReservedOfflineKotDeliveries() {
+ for(const orderId of reservedKotOrders()) {
+  const order=pr.getOrderRow(orderId);if(!order || ["served","completed","cancelled","auto_cancelled"].includes(order.status ?? "") || isKotHandoffReadOnly(orderId))continue;
+  const evidence=getKotEvidence(orderId);if(!evidence)continue;
+  for(const round of evidence.rounds) {
+   if(Date.now()-Date.parse(round.createdAt)>=5*60*1000)continue;
+   for(const doc of readKotDocuments(orderId).filter(doc=>doc.roundId===round.id && doc.state==="reserved")) {
+     try{policyForOrder(order,doc.principal?.action ?? round.principal.action);}catch{continue;}
+     await deliverFrozenKot(doc);
+   }
+  }
+ }
+}
+export function offlineKotStatus(orderId: string) { return { evidence: getKotEvidence(orderId), documents: readKotDocuments(orderId).map(({ bytesBase64, ...document }) => document) }; }
 
 /**
  * Open the drawer with nothing printed.
@@ -303,29 +371,34 @@ export async function reprintReceipt(orderId: string): Promise<{ ok: boolean; er
   }
 }
 
-/** Reprint a station's KOT for all its items — bypasses the ledger. */
-export async function reprintKot(orderId: string, stationId: string | null): Promise<{ ok: boolean; error?: string }> {
-  const order = pr.getOrderRow(orderId);
-  if (!order) return { ok: false, error: "order not found" };
-  // Filter by the frozen plan, not the single station_id mirror — otherwise a
-  // reprint for a station the line reaches only via an add-on comes back empty.
-  const items = pr
-    .getOrderItems(orderId)
-    .filter((i) => !isKotSuppressed(i))
-    .filter((i) => (stationId === null ? stationsOnLine(i).length === 0 : stationsOnLine(i).includes(stationId)));
-  if (items.length === 0) return { ok: false, error: "no items for station" };
-  const targets = resolveKotTargets(pr.getResolvablePrinters(), pr.getEffectiveRoutes(), order.source || "dine_in", stationId);
-  if (targets.length === 0) return { ok: false, error: "no active printer" };
-  const station = stationId ? pr.getStation(stationId) : null;
-  const { time, date } = fmtTime(order.created_at || Date.now());
-  const input = buildKotInput(order, items, station, pr.getTableName(order.table_id ?? undefined), time, date, stationId);
-  if (input.items.length === 0) return { ok: false, error: "no printable lines for station" };
-  input.version = 2;
-  const bytes = renderJob({ kind: "kot", input }, renderContextFromPrinter(targets[0].printer));
+/** Historical copies and known pre-write recovery retain original food and number. */
+export async function repeatOfflineKot(orderId: string, documentId: string, requestKey: string, actorId: string, recovery = false, review?: {reason:string;kitchenConfirmedMissing?:boolean;possibleDuplicateAcknowledged?:boolean;deviceQueueStopped?:boolean}): Promise<OfflineKotOutcome> {
   try {
-    await deliverToPrinter(targets[0].printer, bytes);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: (e as Error).message };
-  }
+    const order = pr.getOrderRow(orderId); if (!order) throw new Error("Order not found");
+    const source = readKotDocuments(orderId).find(document => document.id === documentId);
+    if (!source) throw new Error("Select an original saved KOT destination");
+    const { principal, grant } = policyForOrder(order, recovery && !review ? "recover" : "copy", actorId);
+    if (!grant.body.printerIds.includes(source.printerId) || !grant.body.templateIds.includes(source.templateId)) throw new Error("Original destination is no longer authorized");
+    const sourceRound = getKotEvidence(orderId)?.rounds.find(round => round.id === source.roundId);
+    if (!sourceRound?.policyGrant) throw new Error("KOT_ORIGINAL_RENDERER_UNAVAILABLE");
+    const renderer = await loadKotRenderer(sourceRound.policyGrant as unknown as KotGrant);
+    const document = createKotRepeat(source.id, requestKey, review ? "reviewed_recovery" : recovery ? "recovery" : "reprint_copy", principal, original => {
+      const shared = (original as any).sharedRender;
+      if (!shared) throw new Error("KOT_EXACT_COPY_CONTEXT_UNAVAILABLE");
+      const input = { ...original, sharedRender: { ...shared, context: { ...shared.context, version: 2, kotStatus: "reprint_copy" } } };
+      const result = renderer.engine.renderDocument({ ...hydrateStoredKotRequest(input.sharedRender), scriptRaster: renderer.scriptRaster });
+      if (!result.supported || result.bands?.length) throw new Error("KOT_EXACT_COPY_RENDER_REFUSED");
+      return { input, bytesBase64: Buffer.from(result.bytes).toString("base64") };
+    }, review ? {...review,actorId} : undefined,grant as unknown as Record<string,any>);
+    await deliverFrozenKot(document);
+    return localDeliveryOutcome(orderId, [document.id], true);
+  } catch (error) { return { dispatched: false, outcome: "blocked", reason: (error as Error).message }; }
+}
+export async function reprintKot(_orderId: string, _stationId: string | null): Promise<{ ok: boolean; error?: string }> {
+  return { ok: false, error: "Select an original saved KOT document for an explicit copy; live-order reprints are disabled." };
+}
+
+export function confirmOfflineKotReceived(orderId:string,documentId:string,actorId:string,reason:string) {
+ assertLocalKotActor(actorId);const source=readKotDocuments(orderId).find(doc=>doc.id===documentId);if(!source)throw new Error("KOT_ORIGINAL_NOT_FOUND");
+ return confirmLocalKotReceived(documentId,actorId,reason);
 }

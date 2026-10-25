@@ -1,8 +1,11 @@
+import { assertLocalKotActor } from "./store/kot-auth";
+import { reserveBridgeDelivery, structuredKitchenBridgeBlock } from "./cloud-delivery-guard";
+import { RetryableSendError } from "./tcp-sender";
 import http from "http";
 import { loadConfig } from "./config";
 import { deliverToPrinter } from "./deliver";
 import { recordResult, getHealthSnapshot } from "./health";
-import { hasPrinted, markPrinted } from "./store/print-ledger";
+import { deliveryClaimHeaders, deliveryClaimBody, clearSendAttempt, hasPrinted, markPrinted } from "./store/print-ledger";
 import { renderJob, renderContextFromPrinter, type PrintJobData } from "./render";
 import { logger } from "./logger";
 import {
@@ -36,7 +39,7 @@ import {
   refundPayment,
   getOrder,
 } from "./store/pos-repo";
-import { getAppliedOrderId, recordApplied } from "./store/idempotency";
+import { getAppliedOrderId, recordApplied, applyIdempotentOrderMutation } from "./store/idempotency";
 import { getPrintDiagnostics } from "./store/print-repo";
 import { fireOnCreate, fireOnAddItem, fireReceipt, fireReceiptOnCreate } from "./print/fire";
 
@@ -89,8 +92,9 @@ async function ackJob(serverUrl: string, printJobId: string, agentKey: string): 
         "Content-Type":    "application/json",
         "Authorization":   `Bearer ${agentKey}`,
         "X-Agent-Version": appVersion,
+        ...deliveryClaimHeaders(),
       },
-      body:    JSON.stringify({ action: "ack" }),
+      body:    JSON.stringify({ action: "ack", ...deliveryClaimBody(printJobId) }),
       signal:  AbortSignal.timeout(8000),
     });
   } catch (e) {
@@ -191,7 +195,11 @@ export function startBridgeServer(): http.Server {
           logger.info(`[bridge] received raw job ${printJobId ?? "?"} for ${printerId}`);
           try {
             const bytes = Buffer.from(bytesBase64, "base64");
-            await deliverToPrinter(pc, bytes);
+            if (printJobId) {
+              await reserveBridgeDelivery(config.serverUrl, printJobId, printerId, pc.agentKey);
+            }
+            try { await deliverToPrinter(pc, bytes); }
+            catch (error) { if (printJobId && error instanceof RetryableSendError) clearSendAttempt(printJobId); throw error; }
             recordResult({ printerId, printerName: pc.name, kind: "raw", ok: true });
             // Record to the ledger BEFORE the ack — that ordering bounds the
             // crash window during which a redelivery could double-print.
@@ -229,6 +237,14 @@ export function startBridgeServer(): http.Server {
             return;
           }
 
+          // Even a real cloud ID cannot authenticate arbitrary live-order bytes.
+          // Cloud KOTs use queued server bytes; offline KOTs use the signed local ledger.
+          const kitchenBlock = structuredKitchenBridgeBlock(job.kind);
+          if (kitchenBlock) {
+            send(409, { ok: false, ...kitchenBlock });
+            return;
+          }
+
           const dedupKey = idempotencyKey ?? printJobId;
           if (dedupKey && seenRecently(dedupKey)) {
             logger.info(`[bridge] dedup — skipped duplicate job ${dedupKey}`);
@@ -260,7 +276,11 @@ export function startBridgeServer(): http.Server {
             // dimensions AND for the printer's command language (a label
             // printer that speaks TSPL/ZPL/EPL swallows ESC/POS silently).
             const bytes = renderJob(job, renderContextFromPrinter(pc));
-            await deliverToPrinter(pc, bytes);
+            if (printJobId) {
+              await reserveBridgeDelivery(config.serverUrl, printJobId, printerId, pc.agentKey);
+            }
+            try { await deliverToPrinter(pc, bytes); }
+            catch (error) { if (printJobId && error instanceof RetryableSendError) clearSendAttempt(printJobId); throw error; }
             recordResult({ printerId, printerName: pc.name, kind: job.kind, ok: true });
             // Record to the ledger BEFORE the ack — bounds the crash window
             // during which a redelivery could double-print.
@@ -319,7 +339,9 @@ export function startBridgeServer(): http.Server {
                 email?: string;
                 password?: string;
               };
-              send(200, authenticate(String(email ?? ""), String(password ?? "")));
+              const authenticated = authenticate(String(email ?? ""), String(password ?? ""));
+              if (authenticated.user?.userId) void import("./kot-grant-client").then(module => module.refreshOfflineKotGrant(authenticated.user.userId)).catch(error => logger.warn(`[kot-policy] refresh unavailable: ${(error as Error).message}`));
+              send(200, authenticated);
             } catch (e) {
               send(500, { ok: false, error: (e as Error).message });
             }
@@ -346,14 +368,41 @@ export function startBridgeServer(): http.Server {
               .then(async (raw) => {
                 try {
                   const b = JSON.parse(raw || "{}") as { orderId: string; kind: "receipt" | "kot"; stationId?: string | null };
-                  const { reprintReceipt, reprintKot } = await import("./print/fire");
-                  const r = b.kind === "kot" ? await reprintKot(b.orderId, b.stationId ?? null) : await reprintReceipt(b.orderId);
+                  const { reprintReceipt, offlineKotStatus } = await import("./print/fire");
+                  if (b.kind === "kot") {
+                    assertLocalKotActor(session.userId);
+                    return send(409, { ok: false, code: "KOT_DOCUMENT_SELECTION_REQUIRED", error: "Open KOT status and select an original ticket for a copy or failed-ticket recovery.", status: offlineKotStatus(b.orderId), actions: ["status", "send_new", "retry_failed", "reprint_copy", "confirm_received", "reviewed_recovery", "acquire_continuation"], endpoint: "/local/print/kot" });
+                  }
+                  const r = await reprintReceipt(b.orderId);
                   send(r.ok ? 200 : 400, r);
                 } catch (e) {
                   failp(e);
                 }
               })
               .catch(failp);
+            return;
+          }
+          if (req.method === "POST" && req.url === "/local/print/kot") {
+            readBody(req).then(async raw => {
+              try {
+                const body = JSON.parse(raw || "{}");
+                assertLocalKotActor(session.userId);
+                const printing = await import("./print/fire");
+                if (!["status", "send_new", "retry_failed", "reprint_copy", "confirm_received", "reviewed_recovery", "acquire_continuation"].includes(body.action)) throw new Error("Choose a valid KOT action");
+                if(body.action === "acquire_continuation") {
+                  if(loadConfig().pushContinuedOps!==true)throw new Error("KOT_CONTINUATION_DISABLED: continued-order synchronization is not enabled on this installed agent");
+                  const grantClient=await import("./kot-grant-client");
+                  await grantClient.refreshOfflineKotGrant(session.userId,String(body.orderId));
+                  return okp({kotDispatch:{dispatched:false,outcome:"ownership_acquired",reason:"Exclusive offline ownership is cached for this exact cloud order. Active changes stay on this till until final handoff."},...printing.offlineKotStatus(String(body.orderId))});
+                }
+                if (body.action === "status") return okp(printing.offlineKotStatus(String(body.orderId)));
+                if(body.action === "confirm_received") {if(body.kitchenReceivedConfirmed!==true)throw new Error("Confirm the kitchen received this exact KOT before recording receipt");return okp({operatorReceived:printing.confirmOfflineKotReceived(String(body.orderId),String(body.documentId),session.userId,String(body.reason ?? ""))});}
+                const outcome = body.action === "send_new"
+                  ? await printing.fireStaffKot(String(body.orderId), session.userId)
+                  : await printing.repeatOfflineKot(String(body.orderId), String(body.documentId), String(body.requestKey ?? ""), session.userId, body.action === "retry_failed",body.action === "reviewed_recovery" ? body : undefined);
+                return okp({ kotDispatch: outcome });
+              } catch (error) { failp(error); }
+            }).catch(failp);
             return;
           }
           if (req.method === "GET" && req.url === "/local/pos/menu") return okp({ menu: getMenu() });
@@ -364,20 +413,16 @@ export function startBridgeServer(): http.Server {
           if (req.method === "POST" && req.url.startsWith("/local/pos/order/")) {
             const route = req.url;
             readBody(req)
-              .then((raw) => {
+              .then(async (raw) => {
                 try {
                   const b = JSON.parse(raw || "{}");
                   if (route === "/local/pos/order/create") {
                     const key = typeof b.idempotencyKey === "string" ? b.idempotencyKey : null;
-                    if (key) {
-                      const priorId = getAppliedOrderId(key);
-                      if (priorId) return okp({ order: getOrder(priorId), idempotent: true });
-                    }
-                    const order = createOrder(b) as { id: string };
-                    if (key) recordApplied(key, order.id);
-                    void fireOnCreate(order.id);
+                    const result = applyIdempotentOrderMutation(key, () => createOrder({ ...b, creatorUserId: session.userId }) as { id: string }, getOrder);
+                    const order = result.order;
+                    const kotDispatch = await fireOnCreate(order.id);
                     void fireReceiptOnCreate(order.id);
-                    return okp({ order });
+                    return okp({ order, kotDispatch, idempotent: result.idempotent });
                   }
                   if (route === "/local/pos/order/pay") {
                     const key = typeof b.idempotencyKey === "string" ? b.idempotencyKey : null;
@@ -392,15 +437,17 @@ export function startBridgeServer(): http.Server {
                   }
                   if (route === "/local/pos/order/status") return okp({ order: updateStatus(b.orderId, b.status) });
                   if (route === "/local/pos/order/add-item") {
-                    const key = typeof b.idempotencyKey === "string" ? b.idempotencyKey : null;
-                    if (key) {
-                      const priorId = getAppliedOrderId(key);
-                      if (priorId) return okp({ order: getOrder(priorId), idempotent: true });
+                    const existing=getOrder(b.orderId) as any;
+                    if(existing?.origin === "online") {
+                      if(loadConfig().pushContinuedOps!==true)throw new Error("KOT_CONTINUATION_DISABLED: this agent does not have continued-order synchronization enabled");
+                      assertLocalKotActor(session.userId);
+                      const printing=await import("./print/fire");printing.captureOfflineKotOwnership(String(b.orderId));
                     }
-                    const order = addItem(b.orderId, b.item) as { id: string; addedItemId?: string };
-                    if (key) recordApplied(key, order.id);
-                    void fireOnAddItem(order.id, order.addedItemId);
-                    return okp({ order });
+                    const key = typeof b.idempotencyKey === "string" ? b.idempotencyKey : null;
+                    const result = applyIdempotentOrderMutation(key, () => addItem(b.orderId, b.item) as { id: string; addedItemId?: string }, getOrder);
+                    const order = result.order;
+                    const kotDispatch = await fireOnAddItem(order.id, order.addedItemId);
+                    return okp({ order, kotDispatch, idempotent: result.idempotent });
                   }
                   // TODO(P1): fire void KOT
                   if (route === "/local/pos/order/void-item") return okp({ order: voidItem(b.orderId, b.itemId) });

@@ -10,7 +10,7 @@
 //    unauthenticated biometric/ADMS routes stay loopback-only;
 //  - a valid session token from /local/auth on every request that touches data.
 // The DB key never leaves this machine; a desk only ever holds a 12h token.
-const LAN_ALLOWED_EXACT = new Set(["/ping", "/local/auth"]);
+const LAN_ALLOWED_EXACT = new Set(["/ping", "/local/auth", "/local/print/kot"]);
 const LAN_ALLOWED_PREFIXES = ["/local/pos/", "/local/print/reprint"];
 
 function normalizeAddr(addr: string | undefined): string {

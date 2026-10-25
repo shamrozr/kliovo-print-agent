@@ -23,6 +23,8 @@ export interface KotItem {
 }
 
 export interface KotInput {
+  kotNumber?: number;
+  kotStatus?: "new_order" | "added_items" | "reprint_copy";
   paperWidth?: PaperWidth;
   /** Order reference, e.g. ORD-00123 */
   referenceNumber: string;
@@ -55,6 +57,11 @@ export interface KotInput {
 export function renderKot(input: KotInput): Buffer {
   const pw: PaperWidth = input.paperWidth === 58 ? 58 : 80;
   const b = new ESCPOSBuilder().init().codePage(CP_WPC1256);
+
+  if (input.kotNumber) {
+    b.align("center").size("large").bold(true).line(`KOT #${input.kotNumber}`).size("normal");
+    b.line(input.kotStatus === "reprint_copy" ? "REPRINT - COPY" : input.kotStatus === "added_items" ? "ADDED ITEMS" : "NEW ORDER").bold(false);
+  }
 
   // ── Urgency / recall banners ──────────────────────────────
   if (input.isRecall) {

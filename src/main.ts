@@ -549,6 +549,7 @@ app.whenReady().then(() => {
   // ticks and needlessly forfeit redelivery.
   try {
     initStore();
+    void import("./print/fire").then(module => module.startOfflineKotTimers()).catch(error => logger.warn(`[kot-timer] startup failed: ${(error as Error).message}`));
     initPrintLedger();
     prune(); // sweep on boot
     prunePrintLedger();

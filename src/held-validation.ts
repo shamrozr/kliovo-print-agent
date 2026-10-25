@@ -1,3 +1,4 @@
+import { deliveryClaimHeaders, deliveryClaimBody } from "./store/print-ledger";
 import { DiscardHeldPrint } from "./print-hold";
 import { RetryableSendError } from "./tcp-sender";
 
@@ -7,8 +8,8 @@ export async function authorizeHeldDelivery(serverUrl: string, jobId: string, ag
   try {
     response = await fetch(`${serverUrl}/api/print/${encodeURIComponent(jobId)}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentKey}` },
-      body: JSON.stringify({ action: "validate" }),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentKey}`, ...deliveryClaimHeaders() },
+      body: JSON.stringify({ action: "validate", ...deliveryClaimBody(jobId) }),
       signal: AbortSignal.timeout(4_000),
     });
     if (response.status === 404) throw new DiscardHeldPrint("Ticket no longer exists");

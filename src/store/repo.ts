@@ -1,3 +1,4 @@
+import { getKotEvidence, freezeKotSyncFrame } from "./kot-ledger";
 import fs from "fs";
 import { getStore, prune, DB_PATH } from "./db";
 
@@ -88,6 +89,7 @@ const MIRROR_TABLES: Record<string, string> = {
   recipes: "id",
   settings: "key",
   orders: "id",
+  order_kot_context: "order_id",
   order_items: "id",
   order_payments: "id",
   combos: "id",
@@ -117,6 +119,8 @@ export function mirrorUpsert(table: string, rows: Record<string, unknown>[]): nu
   let n = 0;
   const tx = d.transaction((batch: Record<string, unknown>[]) => {
     for (const row of batch) {
+      const orderId=table === "orders" ? row.id : ["order_items","order_payments","order_kot_context"].includes(table) ? row.order_id : null;
+      if(orderId && d.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='kot_local_owners'").get() && d.prepare("SELECT 1 FROM kot_local_owners WHERE order_id=?").get(orderId)) continue;
       const cols = Object.keys(row).filter((c) => IDENT.test(c));
       if (!cols.includes(pk)) continue;
       const colList = cols.map((c) => `"${c}"`).join(", ");
@@ -500,6 +504,9 @@ export function markSynced(changeLogIds: string[]): { marked: number } {
 // the cloud. Amounts are rupees; we derive tax/service-charge RATES from the
 // stored amounts so the server can reproduce the exact offline totals.
 interface PushOrderPayload {
+  localOrderId?: string;
+  kotEvidence?: Record<string, any>;
+
   offlineRef: string;
   capturedAt: string;
   source?: string;
@@ -533,7 +540,14 @@ export function getOfflineOrdersForPush(): { orderId: string; payload: PushOrder
   const itemsStmt = d.prepare("SELECT * FROM order_items WHERE order_id = ? ORDER BY sort_order ASC");
   const paysStmt = d.prepare("SELECT * FROM order_payments WHERE order_id = ?");
 
-  return orders.map((o) => {
+  return orders.flatMap((o) => {
+    const owned = getKotEvidence(o.id);
+    let birthFields:Record<string,any>={};try{birthFields=JSON.parse(o.fields ?? "{}");}catch{/* legacy */}
+    const protocolOwned = birthFields.kotProtocol === 1;
+    if (protocolOwned && !owned) return []; // Await signed ownership; never downgrade a new client to legacy replay.
+    // Protocol 1 transfers only a finalized immutable snapshot. Active food
+    // stays owned by this local device; v1 has no safe live money-merge lane.
+    if (owned && !["completed", "cancelled"].includes(o.status)) return [];
     const items = itemsStmt.all(o.id) as Array<Record<string, any>>;
     const pays = paysStmt.all(o.id) as Array<Record<string, any>>;
     const subtotal = Number(o.subtotal) || 0;
@@ -570,6 +584,7 @@ export function getOfflineOrdersForPush(): { orderId: string; payload: PushOrder
             picks = [];
           }
           return {
+            localItemId: it.id,
             comboId: it.combo_id,
             comboName: it.combo_name ?? null,
             comboPrice: Number(it.combo_price) || 0,
@@ -580,6 +595,7 @@ export function getOfflineOrdersForPush(): { orderId: string; payload: PushOrder
           };
         }
         return {
+          localItemId: it.id,
           menuItemId: it.menu_item_id ?? null,
           variantId: it.variant_id ?? null,
           name: it.name,
@@ -602,7 +618,8 @@ export function getOfflineOrdersForPush(): { orderId: string; payload: PushOrder
         })),
       totals: { totalAmount: Number(o.total_amount) || 0, paidAmount: Number(o.paid_amount) || 0 },
     };
-    return { orderId: o.id, payload };
+    const frozen = owned ? freezeKotSyncFrame(o.id, payload) as PushOrderPayload : payload;
+    return [{ orderId: o.id, payload: frozen }];
   });
 }
 

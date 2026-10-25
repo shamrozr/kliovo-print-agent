@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 /**
  * Print dedup ledger — the agent half of exactly-once printing.
  *
@@ -29,6 +30,9 @@ export function initPrintLedger(): void {
       print_job_id TEXT PRIMARY KEY, printer_id TEXT NOT NULL, agent_key TEXT NOT NULL,
       attempted_at INTEGER NOT NULL, error TEXT NOT NULL
     )`);
+    getStore().exec(`CREATE TABLE IF NOT EXISTS delivery_claim_owner (singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS delivery_claims (print_job_id TEXT PRIMARY KEY, token TEXT NOT NULL, owner_id TEXT NOT NULL)`);
+    getStore().prepare("INSERT OR IGNORE INTO delivery_claim_owner(singleton,owner_id) VALUES(1,?)").run(randomUUID());
     ready = true;
     logger.info("[ledger] print dedup ledger ready");
   } catch (e) {
@@ -84,10 +88,10 @@ export function markPrinted(printJobId: string, printerId: string, agentKey: str
 export function beginSendAttempt(printJobId: string, printerId: string, agentKey: string): boolean {
   if (!ready) return false;
   try {
-    getStore().prepare(`INSERT INTO pending_print_sends (print_job_id, printer_id, agent_key, attempted_at, error)
+    const attempt = getStore().prepare(`INSERT INTO pending_print_sends (print_job_id, printer_id, agent_key, attempted_at, error)
       VALUES (?, ?, ?, ?, ?) ON CONFLICT(print_job_id) DO NOTHING`)
       .run(printJobId, printerId, agentKey, Date.now(), "Delivery interrupted — check the kitchen for a ticket before reprinting");
-    return true;
+    return attempt.changes === 1;
   } catch (e) {
     logger.error(`[ledger] send intent failed for ${printJobId}: ${(e as Error).message}`);
     return false;
@@ -163,4 +167,29 @@ export function prunePrintLedger(now: number = Date.now()): number {
     logger.error(`[ledger] prune failed: ${(e as Error).message}`);
     return 0;
   }
+}
+
+
+/** Opt-in fencing survives restarts; old servers return no token and remain compatible. */
+export function deliveryClaimHeaders(): Record<string, string> {
+  if (!ready) return {};
+  try {
+    const row = getStore().prepare("SELECT owner_id FROM delivery_claim_owner WHERE singleton=1").get() as { owner_id: string } | undefined;
+    return row ? { "X-Agent-Claim": "1", "X-Agent-Owner": row.owner_id } : {};
+  } catch { return {}; }
+}
+export function rememberDeliveryClaim(jobId: string, token: unknown, ownerId: unknown): boolean {
+  if (typeof token !== "string") return true; // legacy server
+  if (!ready || typeof ownerId !== "string" || deliveryClaimHeaders()["X-Agent-Owner"] !== ownerId) return false;
+  try {
+    getStore().prepare("INSERT INTO delivery_claims(print_job_id,token,owner_id) VALUES(?,?,?) ON CONFLICT(print_job_id) DO UPDATE SET token=excluded.token,owner_id=excluded.owner_id").run(jobId,token,ownerId);
+    return true;
+  } catch { return false; }
+}
+export function deliveryClaimBody(jobId: string): { deliveryClaimToken?: string } {
+  if (!ready) return {};
+  try {
+    const row = getStore().prepare("SELECT token FROM delivery_claims WHERE print_job_id=?").get(jobId) as { token: string } | undefined;
+    return row ? { deliveryClaimToken: row.token } : {};
+  } catch { return {}; }
 }

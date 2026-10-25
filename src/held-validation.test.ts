@@ -1,3 +1,4 @@
+vi.mock("./store/print-ledger", () => ({ deliveryClaimHeaders: () => ({}), deliveryClaimBody: () => ({}) }));
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("./logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 import { authorizeHeldDelivery } from "./held-validation";

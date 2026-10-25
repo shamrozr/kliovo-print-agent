@@ -1,3 +1,4 @@
+import { acceptKotSyncFrame } from "./store/kot-ledger";
 import { loadConfig } from "./config";
 import { planPushSettlement } from "./cloud-push-plan";
 import {
@@ -7,7 +8,7 @@ import {
   markOrdersPushed,
   markSynced,
 } from "./store/repo";
-import { getContinuedOrderOpsForPush, getContinuedOpIds } from "./store/continued-repo";
+import { getContinuedKotPush, settleContinuedKotPush } from "./store/continued-repo";
 import { logger } from "./logger";
 
 const SYNC_INTERVAL_MS = 60_000;
@@ -178,6 +179,7 @@ async function syncOnce(): Promise<void> {
     setState("entitled", "true");
     const upserted = applyMirror(Array.isArray(body.batches) ? body.batches : []);
     logger.info(`[cloud-sync] snapshot applied — ${upserted} rows`);
+    void import("./kot-grant-client").then(module => module.refreshKnownOfflineKotGrants()).catch(error => logger.warn(`[kot-policy] refresh unavailable: ${(error as Error).message}`));
     logSync(true, `Snapshot applied — ${upserted} rows`);
     if (!wasOnline) {
       wasOnline = true;
@@ -226,7 +228,7 @@ async function pushOnce(): Promise<void> {
   }
 
   const body = (await res.json().catch(() => null)) as
-    | { accepted?: number; enabled?: boolean; retry?: string[] }
+    | { accepted?: number; enabled?: boolean; retry?: string[]; acceptedEvidenceFrames?: Array<{ localOrderId: string; frameId: string; contentHash: string; imported: boolean; complete: true }> }
     | null;
   if (!body || body.enabled === false) return;
 
@@ -237,6 +239,7 @@ async function pushOnce(): Promise<void> {
   }
   if (settled.length === 0) return;
   try {
+    for (const frame of body.acceptedEvidenceFrames ?? []) acceptKotSyncFrame(frame);
     const marked = markOrdersPushed(settled.map((t) => t.orderId));
     logger.info(`[cloud-sync] pushed ${toPush.length} offline orders (accepted ${body.accepted ?? 0}, retry ${retry.length}, marked ${marked.marked})`);
   } catch (e) {
@@ -249,22 +252,20 @@ async function pushContinuedOnce(): Promise<void> {
   if (!cfg.pushContinuedOps) return;
   const key = (cfg.offlineDeviceKey ?? "").trim();
   if (!key || !cfg.serverUrl) return;
-  let ops: ReturnType<typeof getContinuedOrderOpsForPush>;
-  let ids: string[];
+  let captured: ReturnType<typeof getContinuedKotPush>;
   try {
-    ops = getContinuedOrderOpsForPush();
-    ids = getContinuedOpIds();
+    captured = getContinuedKotPush();
   } catch (e) {
     logger.warn(`[cloud-sync] read continued ops failed: ${(e as Error).message}`);
     return;
   }
-  if (ops.length === 0) return;
+  if (captured.ops.length === 0) return;
   let res: Response;
   try {
     res = await fetch(`${cfg.serverUrl}/api/offline/orders/ops`, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ ops }),
+      body: JSON.stringify(captured),
       signal: AbortSignal.timeout(20_000),
     });
   } catch (e) {
@@ -276,8 +277,10 @@ async function pushContinuedOnce(): Promise<void> {
     return;
   }
   try {
-    markSynced(ids);
-    logger.info(`[cloud-sync] pushed ${ops.length} continued-order ops`);
+    const body=await res.json();
+    const acceptedIds=settleContinuedKotPush(captured,body?.data ?? body);
+    if(acceptedIds.length)markSynced(acceptedIds);
+    logger.info(`[cloud-sync] pushed ${captured.ops.length} continued-order ops; exact accepted ${acceptedIds.length}`);
   } catch (e) {
     logger.warn(`[cloud-sync] markSynced (continued) failed: ${(e as Error).message}`);
   }
