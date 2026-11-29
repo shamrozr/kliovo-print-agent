@@ -254,6 +254,8 @@ function buildPrinterCard(printer, index) {
       cfg.printers[index].labelLanguage = "tspl";
     }
     labelWrap.style.display = mode === "label" ? "block" : "none";
+    widthBtn.style.display = mode === "label" ? "none" : "";
+    widthHint.style.display = mode === "label" ? "none" : "block";
     setText(modeBadge, mode);
     modeBadge.style.cssText = "font-size:10px;font-weight:600;padding:2px 8px;border-radius:10px;text-transform:uppercase;letter-spacing:0.5px;"
       + (mode === "label"
@@ -379,14 +381,23 @@ function buildPrinterCard(printer, index) {
   const removeBtn = document.createElement("button");
   removeBtn.className = "danger";
   setText(removeBtn, "Remove");
-  actions.append(testBtn, removeBtn);
+  const widthBtn = document.createElement("button");
+  widthBtn.className = "ghost";
+  setText(widthBtn, "Width Test");
+  widthBtn.style.display = printerMode === "label" ? "none" : "";
+  actions.append(testBtn, widthBtn, removeBtn);
+
+  const widthHint = document.createElement("div");
+  widthHint.className = "muted";
+  widthHint.style.cssText = "font-size:12px;margin-top:6px;display:" + (printerMode === "label" ? "none" : "block") + ";";
+  setText(widthHint, "Width Test shows how many characters fit. Set the same width in Kliovo Dine, Settings, Printers.");
 
   const st = document.createElement("div");
   st.className = "status";
   st.id = "st" + index;
 
   const connectionFields = connType === "system" ? sysWrap : row;
-  card.append(header, nameLabel, nameInput, connLabel, connSelect, connectionFields, pidLabel, pidInput, keyLabel, keyInput, widthLabel, widthSelect, modeLabel, modeSelect, labelWrap, drawerWrap, actions, st);
+  card.append(header, nameLabel, nameInput, connLabel, connSelect, connectionFields, pidLabel, pidInput, keyLabel, keyInput, widthLabel, widthSelect, modeLabel, modeSelect, labelWrap, drawerWrap, actions, widthHint, st);
 
   card.querySelectorAll("input[data-field]").forEach(function(input) {
     input.addEventListener("input", function() {
@@ -399,6 +410,18 @@ function buildPrinterCard(printer, index) {
     st.className = "status";
     setText(st, "Sending…");
     window.agent.testPrinter(index).then(function(r) {
+      st.className = r.ok ? "status ok" : "status err";
+      setText(st, r.ok ? "Printed ✓" : (r.error || "Failed"));
+    }).catch(function(e) {
+      st.className = "status err";
+      setText(st, e.message);
+    });
+  });
+
+  widthBtn.addEventListener("click", function() {
+    st.className = "status";
+    setText(st, "Sending…");
+    window.agent.widthTestPrinter(index).then(function(r) {
       st.className = r.ok ? "status ok" : "status err";
       setText(st, r.ok ? "Printed ✓" : (r.error || "Failed"));
     }).catch(function(e) {

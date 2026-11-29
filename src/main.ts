@@ -11,6 +11,7 @@ import { buildDrawerKick } from "./print/drawer";
 import { recordResult, getHealthSnapshot } from "./health";
 import { listSystemPrinters } from "./system-printer";
 import { buildLabelTest } from "./render/label-test";
+import { buildWidthTestPage } from "./print/width-test";
 import { setupAutoUpdater } from "./updater";
 import { initStore, prune } from "./store/db";
 import { getRoutingSnapshot, setLocalRoute, clearLocalRoute } from "./store/print-repo";
@@ -482,6 +483,28 @@ ipcMain.handle("printer:test", async (_, idx: number) => {
       GS,  0x56, 0x42, 0x00,                  // Partial cut
     ]);
   }
+
+  try {
+    await deliverToPrinter(printer, bytes);
+    recordResult({ printerId: printer.printerId, printerName: printer.name, kind: "test", ok: true });
+    return { ok: true };
+  } catch (e) {
+    recordResult({ printerId: printer.printerId, printerName: printer.name, kind: "test", ok: false, error: (e as Error).message });
+    return { ok: false, error: (e as Error).message };
+  }
+});
+
+ipcMain.handle("printer:width-test", async (_, idx: number) => {
+  const config  = loadConfig();
+  const printer = config.printers[idx];
+  if (!printer) return { ok: false, error: "Printer not found at index " + idx };
+
+  const target =
+    printer.connection === "system"
+      ? (printer.systemPrinterName || "(no printer selected)")
+      : `${printer.host}:${printer.port || 9100}`;
+
+  const bytes = buildWidthTestPage({ title: printer.name || target, subtitle: target });
 
   try {
     await deliverToPrinter(printer, bytes);
