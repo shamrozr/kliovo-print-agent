@@ -277,7 +277,7 @@ async function pushContinuedOnce(): Promise<void> {
     return;
   }
   try {
-    const body=await res.json();
+    const body=await res.json() as any;
     const acceptedIds=settleContinuedKotPush(captured,body?.data ?? body);
     if(acceptedIds.length)markSynced(acceptedIds);
     logger.info(`[cloud-sync] pushed ${captured.ops.length} continued-order ops; exact accepted ${acceptedIds.length}`);

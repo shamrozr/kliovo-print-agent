@@ -33,7 +33,7 @@ export async function refreshOfflineKotGrant(creatorUserId: string, orderId?: st
     body: JSON.stringify({ deviceId, terminalId, creatorUserId, assignedStaffId, ownerEpoch, ...(orderId ? { orderId } : {}) }),
     signal: AbortSignal.timeout(10000),
   });
-  const parsed = await response.json().catch(() => null);
+  const parsed = await response.json().catch(() => null) as any;
   const data = parsed?.data ?? parsed;
   if (!response.ok || !data?.grant || !data?.verificationKey) throw new Error(data?.error ?? "Signed offline Print Control is unavailable");
   if (!data.renderCache) throw new Error("Offline KOT requires the exact signed renderer cache");

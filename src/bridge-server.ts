@@ -340,7 +340,8 @@ export function startBridgeServer(): http.Server {
                 password?: string;
               };
               const authenticated = authenticate(String(email ?? ""), String(password ?? ""));
-              if (authenticated.user?.userId) void import("./kot-grant-client").then(module => module.refreshOfflineKotGrant(authenticated.user.userId)).catch(error => logger.warn(`[kot-policy] refresh unavailable: ${(error as Error).message}`));
+              const signedInUserId = authenticated.user?.userId;
+              if (signedInUserId) void import("./kot-grant-client").then(module => module.refreshOfflineKotGrant(signedInUserId)).catch(error => logger.warn(`[kot-policy] refresh unavailable: ${(error as Error).message}`));
               send(200, authenticated);
             } catch (e) {
               send(500, { ok: false, error: (e as Error).message });
