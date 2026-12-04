@@ -1,6 +1,6 @@
 {
   "name": "kliovo-print-agent",
-  "version": "2.15.2",
+  "version": "2.15.3",
   "description": "Kliovo thermal print agent \u2014 routes ESC/POS jobs to local printers",
   "main": "dist/main.js",
   "author": "Kliovo",
