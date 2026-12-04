@@ -7,6 +7,7 @@ import { PrintHold, DEFAULT_HOLD_MS, MAX_HOLD_MS, DiscardHeldPrint, type HeldJob
 import { authorizeHeldDelivery } from "./held-validation";
 import { recordResult } from "./health";
 import { logger } from "./logger";
+import { readNextPollMs } from "./poll-hint";
 import {
   deliveryClaimHeaders, deliveryClaimBody, rememberDeliveryClaim,
   hasPrinted,
@@ -46,14 +47,13 @@ const POLL_FETCH_TIMEOUT_MS = (EXTENDED_WAIT_SECONDS + 10) * 1_000;
 const serverPollHint = new Map<string, number>();
 
 function readPollHint(printerId: string, res: Response): void {
-  const raw = res.headers.get("x-next-poll-ms");
-  if (raw === null) {
+  const ms = readNextPollMs(res);
+  if (ms === null) {
     serverPollHint.delete(printerId);
     return;
   }
-  const ms = Number(raw);
-  if (!Number.isFinite(ms)) return;
-  serverPollHint.set(printerId, Math.min(Math.max(ms, 250), 60_000));
+  if (ms === undefined) return;
+  serverPollHint.set(printerId, ms);
 }
 
 /**

@@ -59,6 +59,13 @@ process.on("unhandledRejection", (reason) => {
 // Keep process alive when all windows close (tray app)
 app.on("window-all-closed", () => { /* intentional no-op — tray app stays alive */ });
 
+// Quit: abort the held tax-relay poll so the server sees it abandoned.
+app.on("before-quit", () => {
+  import("./tax-relay")
+    .then(({ stopTaxRelay }) => stopTaxRelay())
+    .catch(() => {});
+});
+
 function openSettings(): void {
   if (settingsWin && !settingsWin.isDestroyed()) {
     settingsWin.focus();
@@ -97,6 +104,11 @@ ipcMain.handle("config:save",  (_, cfg)  => {
   } catch (e) {
     logger.error("[biometric] failed to re-arm polling after config save:", e);
   }
+  // A changed relay key (or server address) aborts the held relay poll and
+  // starts a fresh one with the new key. Any other save leaves it alone.
+  import("./tax-relay")
+    .then(({ taxRelayConfigSaved }) => taxRelayConfigSaved())
+    .catch((e) => logger.error("[tax-relay] config change failed:", e));
 });
 ipcMain.handle("app:version",  ()        => app.getVersion());
 ipcMain.handle("printers:list", ()        => listSystemPrinters());
