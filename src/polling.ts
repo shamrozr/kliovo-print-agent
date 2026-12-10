@@ -2,7 +2,8 @@ import { app } from "electron";
 import { loadConfig, PrinterEntry } from "./config";
 import { drawerHeaders, drawerFingerprint, withDrawerKick } from "./print/drawer";
 import { deliverToPrinter } from "./deliver";
-import { sendRawToPrinter, RetryableSendError } from "./tcp-sender";
+import { sendRawToPrinter, probeTcp, RetryableSendError } from "./tcp-sender";
+import { PrinterStateReporter, type PrinterStateEntry, type ReportTarget } from "./printer-state";
 import { PrintHold, DEFAULT_HOLD_MS, MAX_HOLD_MS, DiscardHeldPrint, type HeldJob } from "./print-hold";
 import { authorizeHeldDelivery } from "./held-validation";
 import { recordResult } from "./health";
@@ -101,19 +102,70 @@ interface HoldCtx {
 
 const activeSends = new Set<string>();
 
-async function sendQueuedNetwork(printer: PrinterEntry, jobId: string, bytes: Buffer): Promise<void> {
+/** Printers with a real ticket on the wire right now (probes stay off them). */
+const busyPrinters = new Map<string, number>();
+function markBusy(printerId: string, delta: 1 | -1): void {
+  const n = (busyPrinters.get(printerId) ?? 0) + delta;
+  if (n > 0) busyPrinters.set(printerId, n);
+  else busyPrinters.delete(printerId);
+}
+
+/** POST /api/print/agent/printer-state. Resolves the status; throws on network error. */
+async function postPrinterState(target: ReportTarget, entries: PrinterStateEntry[]): Promise<number> {
+  const res = await fetch(`${target.serverUrl}/api/print/agent/printer-state`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${target.agentKey}`,
+      "X-Agent-Version": app.getVersion(),
+      ...deliveryClaimHeaders(),
+    },
+    body: JSON.stringify({ printers: entries }),
+    signal: AbortSignal.timeout(8_000),
+  });
+  void res.body?.cancel().catch(() => {});
+  return res.status;
+}
+
+const printerState = new PrinterStateReporter({
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+  post: postPrinterState,
+  connect: probeTcp,
+  isBusy: (printerId) => busyPrinters.has(printerId),
+  onProbeReachable: (printerId) => {
+    if (hold.nudge(printerId)) logger.info(`[hold] ${printerId} answered a probe; retrying its held tickets now`);
+  },
+  log: (msg) => logger.info(msg),
+});
+
+async function sendQueuedNetwork(serverUrl: string, printer: PrinterEntry, jobId: string, bytes: Buffer): Promise<void> {
   if (!beginSendAttempt(jobId, printer.printerId, printer.agentKey)) {
     throw new RetryableSendError("Print ledger unavailable; delivery paused");
   }
   activeSends.add(jobId);
+  markBusy(printer.printerId, 1);
+  const target = { serverUrl, agentKey: printer.agentKey };
   try {
+    // A probe holding the printer's only socket would make this connect fail.
+    await printerState.waitForProbe(printer.printerId);
     await sendRawToPrinter(printer.host, printer.port || 9100, bytes);
+    printerState.observe(target, printer.printerId, true);
   } catch (error) {
-    if (error instanceof RetryableSendError) clearSendAttempt(jobId);
+    // Classified here, around the connect only: other RetryableSendErrors
+    // (ledger down, validation unreachable) say nothing about the printer.
+    if (error instanceof RetryableSendError) {
+      printerState.observe(target, printer.printerId, false, error.message);
+      clearSendAttempt(jobId);
+    } else {
+      printerState.observe(target, printer.printerId, true); // it connected
+    }
     // Otherwise retain intent until NACK is accepted, including across restart.
     throw error;
   } finally {
     activeSends.delete(jobId);
+    markBusy(printer.printerId, -1);
   }
 }
 
@@ -131,7 +183,7 @@ const hold = new PrintHold<HoldCtx>({
     if (hasPrinted(job.printJobId)) throw new DiscardHeldPrint("Ticket already recorded as printed");
     await authorizeHeldDelivery(job.ctx.serverUrl, job.printJobId, job.ctx.printer.agentKey);
     if (Date.now() - job.enqueuedAt >= job.holdMs) throw new DiscardHeldPrint("Ticket retry window expired");
-    await sendQueuedNetwork(job.ctx.printer, job.printJobId, job.bytes);
+    await sendQueuedNetwork(job.ctx.serverUrl, job.ctx.printer, job.printJobId, job.bytes);
   },
   onPrinted: (job) => {
     lastPrintAt = Date.now();
@@ -307,8 +359,20 @@ async function flushPendingAcks(serverUrl: string): Promise<void> {
   }
 }
 
-async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<void> {
-  const url = `${serverUrl}/api/print/pending?printerId=${encodeURIComponent(printer.printerId)}`;
+/**
+ * Capabilities on the poll URL (v2.16.0). Query params, not headers, so the
+ * server reads them without touching its header allow-list:
+ *  - validatesHeld=1     mirror of the X-Agent-Held-Validation header (kept).
+ *  - validatesHeldAll=1  EVERY held ticket (receipt, label, KOT) is validated
+ *                        with the server before each retry, so a cashier may
+ *                        move a held receipt to another printer safely.
+ *  - probes=1            this agent understands `probe` on the response,
+ *                        including a 200 that carries no job.
+ */
+const POLL_CAPABILITIES = "&validatesHeld=1&validatesHeldAll=1&probes=1";
+
+export async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<void> {
+  const url = `${serverUrl}/api/print/pending?printerId=${encodeURIComponent(printer.printerId)}${POLL_CAPABILITIES}`;
   const res = await fetch(url, {
     headers: {
       Authorization: `Bearer ${printer.agentKey}`,
@@ -343,16 +407,28 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
   // is retried rather than silently considered reported.
   reportedDrawer.set(printer.printerId, drawerFingerprint(printer));
 
-  const { printJobId, bytesBase64, openDrawer, printHoldMs, deliveryClaimToken, deliveryOwnerId } = (await res.json()) as {
-    printJobId:  string;
-    bytesBase64: string;
+  const body = (await res.json()) as {
+    printJobId?:  string;
+    bytesBase64?: string;
     /** Cash changed hands — kick the drawer as this job goes out. Absent on
      *  older servers, which prepend the kick to the bytes themselves. */
     openDrawer?: boolean;
     /** Tenant's unreachable-printer hold window; null = agent decides. Absent on older servers. */
     printHoldMs?: number | null;
     deliveryClaimToken?: string; deliveryOwnerId?: string;
-  };
+    /** "Check now": printer ids to dial once (v2.16.0). May come with no job. */
+    probe?: unknown;
+  } | null;
+
+  // Fired, never awaited: a 2 s dial must not delay the ticket in this response.
+  if (body && body.probe !== undefined) {
+    void printerState
+      .probe(body.probe, usablePrinters(loadConfig().printers), serverUrl)
+      .catch((e) => logger.warn(`[probe] failed: ${(e as Error).message}`));
+  }
+  if (!body || typeof body.printJobId !== "string" || typeof body.bytesBase64 !== "string") return; // probe-only response
+
+  const { printJobId, bytesBase64, openDrawer, printHoldMs, deliveryClaimToken, deliveryOwnerId } = body as typeof body & { printJobId: string; bytesBase64: string };
   if (!rememberDeliveryClaim(printJobId, deliveryClaimToken, deliveryOwnerId)) {
     logger.warn("[poll] claim evidence could not be persisted; delivery paused");
     return;
@@ -362,6 +438,18 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
   // Redelivery of something we are still retrying locally (the server's
   // bounded reclaim re-serves an un-ACKed job after its grace). Printing this
   // copy too would double the ticket the moment the printer answers.
+  // A cashier moved a held ticket to THIS printer: the old printer's copy is
+  // stale (its next validate would 404 anyway). Drop it and print here, unless
+  // it is mid-attempt on the old printer right now, in which case leave this
+  // copy for the server's redelivery so the ticket never prints twice.
+  const heldOn = hold.heldOn(printJobId);
+  if (heldOn !== undefined && heldOn !== printer.printerId) {
+    if (!hold.discard(printJobId, `moved to ${printer.printerId}`)) {
+      logger.info(`[poll] job ${printJobId} moved to ${printer.printerId} but is mid-attempt on ${heldOn}; waiting for redelivery`);
+      return;
+    }
+  }
+
   if (hold.isHeld(printJobId)) {
     reportHeld(serverUrl, printJobId, printer.agentKey, "printer still unreachable (held locally)", resolveHoldMs(printer.printerId, loadConfig().printHoldMs));
     logger.info(`[poll] job ${printJobId} is held locally — redelivery ignored`);
@@ -415,7 +503,7 @@ async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<vo
     if (printer.connection !== "system") {
       // First failed connect enters hold and reports immediately (~2s),
       // instead of hiding the outage behind three quick attempts (~7s).
-      await sendQueuedNetwork(printer, printJobId, bytes);
+      await sendQueuedNetwork(serverUrl, printer, printJobId, bytes);
     } else {
       if (!beginSendAttempt(printJobId, printer.printerId, printer.agentKey)) throw new Error("Print ledger unavailable; delivery paused");
       activeSends.add(printJobId);

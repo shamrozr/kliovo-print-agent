@@ -104,6 +104,44 @@ export class PrintHold<C = unknown> {
     return this.printers.get(printerId)?.queue.length ?? 0;
   }
 
+  /** Which printer is holding this job id, if any. */
+  heldOn(printJobId: string): string | undefined {
+    if (!this.held.has(printJobId)) return undefined;
+    for (const [printerId, s] of this.printers) {
+      if (s.queue.some((j) => j.printJobId === printJobId)) return printerId;
+    }
+    return undefined;
+  }
+
+  /**
+   * Drop a held job without NACKing it (the server moved it elsewhere). Returns
+   * false when that job is the one being attempted right now: it may be mid
+   * connect, so the caller must not print another copy yet.
+   */
+  discard(printJobId: string, reason: string): boolean {
+    for (const [printerId, s] of this.printers) {
+      const job = s.queue.find((j) => j.printJobId === printJobId);
+      if (!job) continue;
+      if (s.running && s.queue[0] === job) return false;
+      this.release(job, s);
+      this.deps.log(`[hold] discarded ${printJobId} on ${printerId}: ${reason}`);
+      if (s.queue.length === 0 && !s.running) {
+        if (s.timer !== null) this.deps.clearTimer(s.timer);
+        this.printers.delete(printerId);
+      }
+      return true;
+    }
+    return true;
+  }
+
+  /** The printer answered a probe: try its queue now instead of at the next backoff. */
+  nudge(printerId: string): boolean {
+    const s = this.printers.get(printerId);
+    if (!s || s.running || s.queue.length === 0) return false;
+    this.schedule(printerId, s, 0);
+    return true;
+  }
+
   /**
    * Hold a job. Returns false when the id is already held (a redelivery) or the
    * printer's queue is full — in the latter case the caller should NACK so the

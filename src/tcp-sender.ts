@@ -103,3 +103,36 @@ export async function deliverRawWithRetry(host: string, port: number, bytes: Buf
   }
   throw lastErr;
 }
+
+/**
+ * "Check now" probe: open one connection, send NOTHING, close gracefully.
+ * Resolves on connect, rejects with the connect error or a timeout. Writing
+ * zero bytes means a probe can never put anything on paper.
+ */
+export function probeTcp(host: string, port: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        socket.destroy();
+        reject(err);
+        return;
+      }
+      // FIN, not RST: some cheap printers stall on an abrupt reset. Destroy
+      // anyway if the printer never closes its side.
+      socket.end();
+      setTimeout(() => socket.destroy(), 1_000).unref?.();
+      resolve();
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("timeout", () => finish(new Error(`TCP connect timeout after ${timeoutMs}ms to ${host}:${port}`)));
+    socket.on("error", (err) => finish(err)); // `on`: a late reset after close must not go unhandled
+    socket.connect(port, host, () => {
+      socket.setTimeout(0);
+      finish();
+    });
+  });
+}

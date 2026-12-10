@@ -195,3 +195,56 @@ describe("server revocation of held tickets", () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("v2.16.0: discard moves on, moved tickets, probe nudge", () => {
+  it("after a server discard the next held ticket is tried within the flush gap, not the backoff", async () => {
+    const { DiscardHeldPrint } = await import("./print-hold");
+    const { hold, t, printed, deliver } = makeHold({
+      deliverImpl: async (_p, jobId) => { if (jobId === "revoked") throw new DiscardHeldPrint("moved"); },
+    });
+    hold.enqueue({ printerId: "p1", printJobId: "revoked", bytes, holdMs: 60_000, error: "down", ctx: {} });
+    hold.enqueue({ printerId: "p1", printJobId: "next", bytes, holdMs: 60_000, error: "down", ctx: {} });
+    await t.advance(HOLD_BACKOFF_MS[0]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    await t.advance(500); // well under the 3 s backoff
+    expect(printed).toEqual(["next"]);
+  });
+
+  it("heldOn names the holding printer; discard drops a waiting job silently", async () => {
+    const { hold, t, gaveUp, printed, deliver } = makeHold({ deliverImpl: async () => { throw new Retryable("down"); } });
+    hold.enqueue({ printerId: "p1", printJobId: "j1", bytes, holdMs: 60_000, error: "down", ctx: {} });
+    expect(hold.heldOn("j1")).toBe("p1");
+    expect(hold.heldOn("nope")).toBeUndefined();
+    expect(hold.discard("j1", "moved to p2")).toBe(true);
+    expect(hold.isHeld("j1")).toBe(false);
+    expect(hold.has("p1")).toBe(false);
+    await t.advance(120_000);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(gaveUp).toEqual([]);
+    expect(printed).toEqual([]);
+    expect(t.pending()).toBe(0);
+  });
+
+  it("discard refuses the job that is mid-attempt (it may be connecting)", async () => {
+    let release!: () => void;
+    const { hold, t } = makeHold({ deliverImpl: () => new Promise<void>((r) => (release = r)) });
+    hold.enqueue({ printerId: "p1", printJobId: "j1", bytes, holdMs: 60_000, error: "down", ctx: {} });
+    const advancing = t.advance(HOLD_BACKOFF_MS[0]);
+    await Promise.resolve();
+    expect(hold.discard("j1", "moved")).toBe(false);
+    release();
+    await advancing;
+  });
+
+  it("nudge retries a held printer now instead of at its next backoff", async () => {
+    let fail = true;
+    const { hold, t, printed } = makeHold({ deliverImpl: async () => { if (fail) throw new Retryable("down"); } });
+    hold.enqueue({ printerId: "p1", printJobId: "j1", bytes, holdMs: 120_000, error: "down", ctx: {} });
+    await t.advance(HOLD_BACKOFF_MS[0]); // fails, next attempt in 5 s
+    fail = false;
+    expect(hold.nudge("p1")).toBe(true);
+    await t.advance(1);
+    expect(printed).toEqual(["j1"]);
+    expect(hold.nudge("p1")).toBe(false);
+  });
+});
