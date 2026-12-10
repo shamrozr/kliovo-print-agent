@@ -3,7 +3,7 @@ import { loadConfig, PrinterEntry } from "./config";
 import { drawerHeaders, drawerFingerprint, withDrawerKick } from "./print/drawer";
 import { deliverToPrinter } from "./deliver";
 import { sendRawToPrinter, probeTcp, RetryableSendError } from "./tcp-sender";
-import { PrinterStateReporter, type PrinterStateEntry, type ReportTarget } from "./printer-state";
+import { PrinterStateReporter, type PrinterStateReport, type ReportTarget } from "./printer-state";
 import { PrintHold, DEFAULT_HOLD_MS, MAX_HOLD_MS, DiscardHeldPrint, type HeldJob } from "./print-hold";
 import { authorizeHeldDelivery } from "./held-validation";
 import { recordResult } from "./health";
@@ -110,9 +110,9 @@ function markBusy(printerId: string, delta: 1 | -1): void {
   else busyPrinters.delete(printerId);
 }
 
-/** POST /api/print/agent/printer-state. Resolves the status; throws on network error. */
-async function postPrinterState(target: ReportTarget, entries: PrinterStateEntry[]): Promise<number> {
-  const res = await fetch(`${target.serverUrl}/api/print/agent/printer-state`, {
+/** POST /api/print/agent/printer-state?printerId=X with X's key. Resolves the status; throws on network error. */
+async function postPrinterState(target: ReportTarget, report: PrinterStateReport): Promise<number> {
+  const res = await fetch(`${target.serverUrl}/api/print/agent/printer-state?printerId=${encodeURIComponent(target.printerId)}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -120,7 +120,7 @@ async function postPrinterState(target: ReportTarget, entries: PrinterStateEntry
       "X-Agent-Version": app.getVersion(),
       ...deliveryClaimHeaders(),
     },
-    body: JSON.stringify({ printers: entries }),
+    body: JSON.stringify(report),
     signal: AbortSignal.timeout(8_000),
   });
   void res.body?.cancel().catch(() => {});
@@ -146,20 +146,20 @@ async function sendQueuedNetwork(serverUrl: string, printer: PrinterEntry, jobId
   }
   activeSends.add(jobId);
   markBusy(printer.printerId, 1);
-  const target = { serverUrl, agentKey: printer.agentKey };
+  const target = { serverUrl, printerId: printer.printerId, agentKey: printer.agentKey };
   try {
     // A probe holding the printer's only socket would make this connect fail.
     await printerState.waitForProbe(printer.printerId);
     await sendRawToPrinter(printer.host, printer.port || 9100, bytes);
-    printerState.observe(target, printer.printerId, true);
+    printerState.observe(target, true);
   } catch (error) {
     // Classified here, around the connect only: other RetryableSendErrors
     // (ledger down, validation unreachable) say nothing about the printer.
     if (error instanceof RetryableSendError) {
-      printerState.observe(target, printer.printerId, false, error.message);
+      printerState.observe(target, false, error.message);
       clearSendAttempt(jobId);
     } else {
-      printerState.observe(target, printer.printerId, true); // it connected
+      printerState.observe(target, true); // it connected
     }
     // Otherwise retain intent until NACK is accepted, including across restart.
     throw error;
@@ -359,20 +359,8 @@ async function flushPendingAcks(serverUrl: string): Promise<void> {
   }
 }
 
-/**
- * Capabilities on the poll URL (v2.16.0). Query params, not headers, so the
- * server reads them without touching its header allow-list:
- *  - validatesHeld=1     mirror of the X-Agent-Held-Validation header (kept).
- *  - validatesHeldAll=1  EVERY held ticket (receipt, label, KOT) is validated
- *                        with the server before each retry, so a cashier may
- *                        move a held receipt to another printer safely.
- *  - probes=1            this agent understands `probe` on the response,
- *                        including a 200 that carries no job.
- */
-const POLL_CAPABILITIES = "&validatesHeld=1&validatesHeldAll=1&probes=1";
-
 export async function pollPrinter(serverUrl: string, printer: PrinterEntry): Promise<void> {
-  const url = `${serverUrl}/api/print/pending?printerId=${encodeURIComponent(printer.printerId)}${POLL_CAPABILITIES}`;
+  const url = `${serverUrl}/api/print/pending?printerId=${encodeURIComponent(printer.printerId)}`;
   const res = await fetch(url, {
     headers: {
       Authorization: `Bearer ${printer.agentKey}`,
@@ -383,7 +371,12 @@ export async function pollPrinter(serverUrl: string, printer: PrinterEntry): Pro
       ...deliveryClaimHeaders(),
       // Opt into the server-side long-poll hold (see EXTENDED_WAIT_SECONDS).
       "X-Agent-Wait": String(EXTENDED_WAIT_SECONDS),
+      // Held tickets are validated with the server before every retry. Since
+      // 2.16.0 that covers every document type (receipt, label, KOT); the
+      // server keys "validates all" off X-Agent-Version >= 2.16.0.
       "X-Agent-Held-Validation": "1",
+      // Understands `X-Print-Probe: 1` on the response ("Check now").
+      "X-Agent-Probes": "1",
       ...dedupHeader(),
       ...deliveryClaimHeaders(),
       // Tells the server this agent emits its own drawer kick from the
@@ -395,6 +388,14 @@ export async function pollPrinter(serverUrl: string, printer: PrinterEntry): Pro
   });
 
   readPollHint(printer.printerId, res);
+
+  // "Check now" for THIS printer. A header, so it rides on 204s as well.
+  // Fired, never awaited: a 2 s dial must not delay a ticket in this response.
+  if (res.headers.get("x-print-probe") === "1") {
+    void printerState
+      .probe(printer, serverUrl)
+      .catch((e) => logger.warn(`[probe] ${printer.printerId} failed: ${(e as Error).message}`));
+  }
 
   if (res.status === 204) return; // Idle — no queued jobs
   if (!res.ok) {
@@ -416,17 +417,9 @@ export async function pollPrinter(serverUrl: string, printer: PrinterEntry): Pro
     /** Tenant's unreachable-printer hold window; null = agent decides. Absent on older servers. */
     printHoldMs?: number | null;
     deliveryClaimToken?: string; deliveryOwnerId?: string;
-    /** "Check now": printer ids to dial once (v2.16.0). May come with no job. */
-    probe?: unknown;
   } | null;
-
-  // Fired, never awaited: a 2 s dial must not delay the ticket in this response.
-  if (body && body.probe !== undefined) {
-    void printerState
-      .probe(body.probe, usablePrinters(loadConfig().printers), serverUrl)
-      .catch((e) => logger.warn(`[probe] failed: ${(e as Error).message}`));
-  }
-  if (!body || typeof body.printJobId !== "string" || typeof body.bytesBase64 !== "string") return; // probe-only response
+  // Defensive: a 200 without a job is never printed.
+  if (!body || typeof body.printJobId !== "string" || typeof body.bytesBase64 !== "string") return;
 
   const { printJobId, bytesBase64, openDrawer, printHoldMs, deliveryClaimToken, deliveryOwnerId } = body as typeof body & { printJobId: string; bytesBase64: string };
   if (!rememberDeliveryClaim(printJobId, deliveryClaimToken, deliveryOwnerId)) {

@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   PrinterStateReporter, COALESCE_MS, OLD_SERVER_MUTE_MS, NETWORK_RETRY_MS,
-  PROBE_COOLDOWN_MS, PROBE_MAX_PER_RESPONSE, PROBE_TIMEOUT_MS,
-  type PrinterStateDeps, type PrinterStateEntry, type ReportTarget, type ProbeablePrinter,
+  PROBE_COOLDOWN_MS, PROBE_TIMEOUT_MS,
+  type PrinterStateDeps, type PrinterStateReport, type ReportTarget, type ProbeablePrinter,
 } from "./printer-state";
 
 function fakeTime() {
@@ -32,15 +32,17 @@ function fakeTime() {
   };
 }
 
-const T: ReportTarget = { serverUrl: "https://dine.test", agentKey: "k1" };
+const SERVER = "https://dine.test";
+const tgt = (printerId: string, agentKey = `key_${printerId}`): ReportTarget => ({ serverUrl: SERVER, printerId, agentKey });
+const P1 = tgt("p1");
 
-function make(opts: { status?: number | (() => number | Promise<number>); connect?: PrinterStateDeps["connect"]; busy?: string[] } = {}) {
+function make(opts: { status?: number | ((t: ReportTarget) => number | Promise<number>); connect?: PrinterStateDeps["connect"]; busy?: string[] } = {}) {
   const t = fakeTime();
-  const posts: { target: ReportTarget; entries: PrinterStateEntry[] }[] = [];
-  const post = vi.fn(async (target: ReportTarget, entries: PrinterStateEntry[]) => {
-    posts.push({ target, entries: entries.map((e) => ({ ...e })) });
+  const posts: { target: ReportTarget; report: PrinterStateReport }[] = [];
+  const post = vi.fn(async (target: ReportTarget, report: PrinterStateReport) => {
+    posts.push({ target, report: { ...report } });
     const s = opts.status;
-    return typeof s === "function" ? s() : (s ?? 200);
+    return typeof s === "function" ? s(target) : (s ?? 200);
   });
   const connect = vi.fn(opts.connect ?? (async () => {}));
   const onProbeReachable = vi.fn();
@@ -51,100 +53,113 @@ function make(opts: { status?: number | (() => number | Promise<number>); connec
   return { r, t, posts, post, connect, onProbeReachable };
 }
 
-describe("printer state reports: event-driven, coalesced", () => {
+describe("printer state reports: event-driven, coalesced, one POST per printer", () => {
   it("sends nothing without a change, and nothing on a timer", async () => {
     const { r, t, post } = make();
-    r.observe(T, "p1", true);
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(1); // unknown -> reachable, once
-    for (let i = 0; i < 50; i++) r.observe(T, "p1", true);
+    for (let i = 0; i < 50; i++) r.observe(P1, true);
     await t.advance(60 * 60 * 1000);
     expect(post).toHaveBeenCalledTimes(1);
     expect(t.pending()).toBe(0);
   });
 
-  it("coalesces changes for 5 s into one POST with the latest state per printer", async () => {
+  it("coalesces for 5 s: latest state per printer, one POST per printer with its own key", async () => {
     const { r, t, posts } = make();
-    r.observe(T, "p1", false, "ECONNREFUSED");
+    r.observe(P1, false, "ECONNREFUSED");
     await t.advance(1_000);
-    r.observe(T, "p2", false, "EHOSTUNREACH");
-    r.observe(T, "p1", true);
-    r.observe(T, "p1", false, "ETIMEDOUT " + "x".repeat(500));
+    r.observe(tgt("p2"), false, "EHOSTUNREACH");
+    r.observe(P1, true);
+    r.observe(P1, false, "ETIMEDOUT " + "x".repeat(500));
     expect(posts).toHaveLength(0);
     await t.advance(COALESCE_MS - 1_000);
-    expect(posts).toHaveLength(1);
-    const entries = posts[0].entries;
-    expect(entries.map((e) => [e.printerId, e.reachable])).toEqual([["p1", false], ["p2", false]]);
-    expect(entries[0].reason!.length).toBe(200);
-    expect(entries[0].reason!.startsWith("ETIMEDOUT")).toBe(true);
-    expect(entries[0].at).toMatch(/^\d{4}-\d\d-\d\dT/);
-    expect(entries[0].probe).toBeUndefined();
+    expect(posts.map((p) => [p.target.printerId, p.target.agentKey, p.report.reachable])).toEqual([
+      ["p1", "key_p1", false],
+      ["p2", "key_p2", false],
+    ]);
+    const r1 = posts[0].report;
+    expect(r1.reason!.length).toBe(200);
+    expect(r1.reason!.startsWith("ETIMEDOUT")).toBe(true);
+    expect(r1.at).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(Object.keys(r1).sort()).toEqual(["at", "reachable", "reason"]);
   });
 
   it("a flap back to the state the server already has inside the window sends nothing", async () => {
     const { r, t, post } = make();
-    r.observe(T, "p1", true);
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
-    expect(post).toHaveBeenCalledTimes(1);
-    r.observe(T, "p1", false, "blip");
-    r.observe(T, "p1", true);
+    r.observe(P1, false, "blip");
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(1);
   });
 
-  it("reports 'printer is back' (unreachable -> reachable)", async () => {
+  it("reports 'printer is back' (unreachable -> reachable) with no reason", async () => {
     const { r, t, posts } = make();
-    r.observe(T, "p1", false, "ECONNREFUSED");
+    r.observe(P1, false, "ECONNREFUSED");
     await t.advance(COALESCE_MS);
-    r.observe(T, "p1", true);
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
-    expect(posts.map((p) => p.entries[0].reachable)).toEqual([false, true]);
-    expect(posts[1].entries[0].reason).toBeUndefined();
+    expect(posts.map((p) => p.report.reachable)).toEqual([false, true]);
+    expect(posts[1].report.reason).toBeUndefined();
   });
 
-  it("sends one POST per agent key, never mixing printers of different keys", async () => {
-    const { r, t, posts } = make();
-    r.observe(T, "p1", false, "x");
-    r.observe({ ...T, agentKey: "k2" }, "p2", false, "y");
+  it.each([[true, false], [false, true]])("server had %s, report of %s in flight, printer flips back: real state is re-sent", async (initial, flipped) => {
+    let release!: (s: number) => void;
+    let deferNext = false;
+    const { r, t, posts } = make({ status: () => (deferNext ? new Promise<number>((res) => (release = res)) : 200) });
+    r.observe(P1, initial, "first");
     await t.advance(COALESCE_MS);
-    expect(posts).toHaveLength(2);
-    expect(posts.map((p) => [p.target.agentKey, p.entries.map((e) => e.printerId)])).toEqual([["k1", ["p1"]], ["k2", ["p2"]]]);
+    deferNext = true;
+    r.observe(P1, flipped, "second");
+    await t.advance(COALESCE_MS); // POST of `flipped` now in flight
+    deferNext = false;
+    r.observe(P1, initial, "third"); // equals the old reported value
+    release(200);
+    await t.advance(0);
+    await t.advance(COALESCE_MS);
+    expect(posts.map((p) => p.report.reachable)).toEqual([initial, flipped, initial]);
   });
 });
 
 describe("printer state reports: old server and failures", () => {
-  it.each([404, 501, 400, 405])("HTTP %s silences state AND probe reports for 30 min, no retry", async (status) => {
-    const { r, t, post, connect } = make({ status });
-    r.observe(T, "p1", false, "down");
+  it.each([404, 501, 400, 405])("HTTP %s silences that printer (state AND probe) for 30 min, no retry", async (status) => {
+    const { r, t, post, connect } = make({ status: (target) => (target.printerId === "p1" ? status : 200) });
+    r.observe(P1, false, "down");
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(1);
     expect(t.pending()).toBe(0); // no retry scheduled
     for (let i = 0; i < 20; i++) {
-      r.observe(T, "p1", i % 2 === 0, "flap");
+      r.observe(P1, i % 2 === 0, "flap");
       await t.advance(COALESCE_MS);
     }
-    await r.probe(["p1"], [{ printerId: "p1", agentKey: "k1", host: "10.0.0.5", port: 9100 }], T.serverUrl);
+    await r.probe({ printerId: "p1", agentKey: "key_p1", host: "10.0.0.5", port: 9100 }, SERVER);
     expect(connect).not.toHaveBeenCalled();
     expect(post).toHaveBeenCalledTimes(1);
-    await t.advance(OLD_SERVER_MUTE_MS);
-    r.observe(T, "p1", true); // loop ended on unreachable; this is a change
+    // Another printer is unaffected.
+    r.observe(tgt("p2"), false, "down");
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(2);
+    await t.advance(OLD_SERVER_MUTE_MS);
+    r.observe(P1, true); // loop ended on unreachable; this is a change
+    await t.advance(COALESCE_MS);
+    expect(post).toHaveBeenCalledTimes(3);
   });
 
-  it("other non-2xx drops the batch without retry or mute", async () => {
+  it("other non-2xx drops the report without retry or mute", async () => {
     const { r, t, post } = make({ status: 503 });
-    r.observe(T, "p1", false, "down");
+    r.observe(P1, false, "down");
     await t.advance(COALESCE_MS + NETWORK_RETRY_MS * 3);
     expect(post).toHaveBeenCalledTimes(1);
-    r.observe(T, "p1", true);
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(2);
   });
 
   it("network error retries exactly once after backoff, then drops", async () => {
     const { r, t, post } = make({ status: () => Promise.reject(new Error("ENOTFOUND")) });
-    r.observe(T, "p1", false, "down");
+    r.observe(P1, false, "down");
     await t.advance(COALESCE_MS);
     expect(post).toHaveBeenCalledTimes(1);
     await t.advance(NETWORK_RETRY_MS);
@@ -156,87 +171,78 @@ describe("printer state reports: old server and failures", () => {
   it("a late retry never overwrites a newer state", async () => {
     let fail = true;
     const { r, t, posts } = make({ status: () => (fail ? Promise.reject(new Error("offline")) : 200) });
-    r.observe(T, "p1", false, "down");
+    r.observe(P1, false, "down");
     await t.advance(COALESCE_MS); // fails, retry armed
     fail = false;
-    r.observe(T, "p1", true);
+    r.observe(P1, true);
     await t.advance(NETWORK_RETRY_MS);
-    // The retry's stale "false" was filtered; only the fresh "true" went out.
-    expect(posts.slice(1).flatMap((p) => p.entries.map((e) => e.reachable))).toEqual([true]);
+    expect(posts.slice(1).map((p) => p.report.reachable)).toEqual([true]);
   });
 });
 
 describe("check now probes", () => {
-  const net = (id: string, key = "k1"): ProbeablePrinter => ({ printerId: id, agentKey: key, host: `10.0.0.${id.length}`, port: 9100, connection: "network" });
+  const net = (id: string, host = "10.0.0.20"): ProbeablePrinter => ({ printerId: id, agentKey: `key_${id}`, host, port: 9100, connection: "network" });
 
-  it("dials each known network printer once with no bytes, reports immediately with probe and ms", async () => {
-    const { r, t, posts, connect, onProbeReachable } = make({
-      connect: async (host) => { if (host === "10.0.0.99") throw new Error("ECONNREFUSED"); },
-    });
-    const printers = [net("p1"), { ...net("p2"), host: "10.0.0.99" }, { printerId: "usb", agentKey: "k1", host: "", port: 0, connection: "system" as const }];
-    await r.probe(["p1", "p2", "usb", "ghost", "p1"], printers, T.serverUrl);
-    expect(connect).toHaveBeenCalledTimes(2);
-    expect(connect.mock.calls[0]).toEqual(["10.0.0.2", 9100, PROBE_TIMEOUT_MS]);
+  it("dials once with no bytes and reports immediately with probe and ms", async () => {
+    const { r, t, posts, connect, onProbeReachable } = make();
+    await r.probe(net("p1"), SERVER);
+    expect(connect).toHaveBeenCalledWith("10.0.0.20", 9100, PROBE_TIMEOUT_MS);
     expect(posts).toHaveLength(1); // not coalesced: sent without advancing time
-    const byId = Object.fromEntries(posts[0].entries.map((e) => [e.printerId, e]));
-    expect(byId.p1).toMatchObject({ reachable: true, probe: true, ms: 0 });
-    expect(byId.p2).toMatchObject({ reachable: false, probe: true, reason: "ECONNREFUSED" });
-    expect(byId.usb).toMatchObject({ reachable: null, probe: true, reason: "system printer" });
-    expect(byId.ghost).toBeUndefined();
+    expect(posts[0].target).toEqual(tgt("p1"));
+    expect(posts[0].report).toMatchObject({ reachable: true, probe: true, ms: 0 });
     expect(onProbeReachable).toHaveBeenCalledWith("p1");
-    expect(onProbeReachable).not.toHaveBeenCalledWith("p2");
     expect(t.pending()).toBe(0);
   });
 
-  it("never probes more than 10 printers per response", async () => {
-    const { r, connect, posts } = make();
-    const printers = Array.from({ length: 25 }, (_, i) => net(`p${i}`));
-    await r.probe(printers.map((p) => p.printerId), printers, T.serverUrl);
-    expect(connect).toHaveBeenCalledTimes(PROBE_MAX_PER_RESPONSE);
-    expect(posts[0].entries).toHaveLength(PROBE_MAX_PER_RESPONSE);
+  it("reports a refused connect as unreachable with the error", async () => {
+    const { r, posts, onProbeReachable } = make({ connect: async () => { throw new Error("connect ECONNREFUSED"); } });
+    await r.probe(net("p1"), SERVER);
+    expect(posts[0].report).toMatchObject({ reachable: false, probe: true, reason: "connect ECONNREFUSED" });
+    expect(onProbeReachable).not.toHaveBeenCalled();
+  });
+
+  it("a system/USB printer is never dialed: reachable null, reason system printer", async () => {
+    const { r, posts, connect } = make();
+    await r.probe({ printerId: "usb", agentKey: "key_usb", host: "", port: 0, connection: "system" }, SERVER);
+    expect(connect).not.toHaveBeenCalled();
+    expect(posts[0].report).toMatchObject({ reachable: null, probe: true, reason: "system printer" });
   });
 
   it("never probes the same printer more than once per 10 s", async () => {
     const { r, t, connect } = make();
-    const printers = [net("p1")];
-    await r.probe(["p1"], printers, T.serverUrl);
-    await r.probe(["p1"], printers, T.serverUrl);
+    await r.probe(net("p1"), SERVER);
+    await r.probe(net("p1"), SERVER);
     await t.advance(PROBE_COOLDOWN_MS - 1);
-    await r.probe(["p1"], printers, T.serverUrl);
+    await r.probe(net("p1"), SERVER);
     expect(connect).toHaveBeenCalledTimes(1);
-    await t.advance(1);
-    await r.probe(["p1"], printers, T.serverUrl);
+    await r.probe(net("p2"), SERVER); // other printers have their own limit
     expect(connect).toHaveBeenCalledTimes(2);
+    await t.advance(1);
+    await r.probe(net("p1"), SERVER);
+    expect(connect).toHaveBeenCalledTimes(3);
   });
 
   it("does not dial a printer that is mid-send", async () => {
     const { r, connect, posts } = make({ busy: ["p1"] });
-    await r.probe(["p1"], [net("p1")], T.serverUrl);
+    await r.probe(net("p1"), SERVER);
     expect(connect).not.toHaveBeenCalled();
-    expect(posts[0].entries[0]).toMatchObject({ printerId: "p1", reachable: null, probe: true });
-  });
-
-  it("ignores junk probe fields", async () => {
-    const { r, connect, post } = make();
-    for (const junk of [null, "p1", 5, {}, [], [1, null, {}]]) await r.probe(junk, [net("p1")], T.serverUrl);
-    expect(connect).not.toHaveBeenCalled();
-    expect(post).not.toHaveBeenCalled();
+    expect(posts[0].report).toMatchObject({ reachable: null, probe: true });
   });
 
   it("probe results do not swallow the send-derived 'printer is back' report", async () => {
     const { r, t, posts } = make();
-    r.observe(T, "p1", false, "down");
+    r.observe(P1, false, "down");
     await t.advance(COALESCE_MS);
-    await r.probe(["p1"], [net("p1")], T.serverUrl);
-    r.observe(T, "p1", true);
+    await r.probe(net("p1"), SERVER);
+    r.observe(P1, true);
     await t.advance(COALESCE_MS);
-    expect(posts.map((p) => [p.entries[0].reachable, !!p.entries[0].probe])).toEqual([[false, false], [true, true], [true, false]]);
+    expect(posts.map((p) => [p.report.reachable, !!p.report.probe])).toEqual([[false, false], [true, true], [true, false]]);
   });
 
   it("a real send waits for an in-flight probe on the same printer", async () => {
     let release!: () => void;
     const { r } = make({ connect: () => new Promise<void>((res) => (release = res)) });
-    const probing = r.probe(["p1"], [net("p1")], T.serverUrl);
+    const probing = r.probe(net("p1"), SERVER);
     let waited = false;
     const wait = r.waitForProbe("p1").then(() => { waited = true; });
     await Promise.resolve();
@@ -245,24 +251,5 @@ describe("check now probes", () => {
     await probing;
     await wait;
     expect(waited).toBe(true);
-  });
-});
-
-describe("a change while a report is in flight", () => {
-  it.each([[true, false], [false, true]])("server had %s, report of %s in flight, printer flips back: real state is re-sent", async (initial, flipped) => {
-    let release!: (s: number) => void;
-    let deferNext = false;
-    const { r, t, posts } = make({ status: () => (deferNext ? new Promise<number>((res) => (release = res)) : 200) });
-    r.observe(T, "p1", initial, "first");
-    await t.advance(COALESCE_MS);
-    deferNext = true;
-    r.observe(T, "p1", flipped, "second");
-    await t.advance(COALESCE_MS); // POST of `flipped` now in flight
-    deferNext = false;
-    r.observe(T, "p1", initial, "third"); // equals the old reported value: dropped as a no-op today
-    release(200);
-    await t.advance(0); // let the in-flight POST settle
-    await t.advance(COALESCE_MS);
-    expect(posts.map((p) => p.entries[0].reachable)).toEqual([initial, flipped, initial]);
   });
 });

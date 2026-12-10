@@ -58,18 +58,16 @@ afterEach(() => {
 });
 
 describe("poll capabilities (v2.16.0)", () => {
-  it("advertises validatesHeld, validatesHeldAll and probes, and keeps the held-validation header", async () => {
+  it("keeps X-Agent-Held-Validation: 1 exactly, adds X-Agent-Probes: 1, and adds no query params", async () => {
     const { pollPrinter } = await load();
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await pollPrinter("https://dine.test", A as never);
     const [first] = calls();
-    const url = new URL(first.url);
-    expect(url.pathname).toBe("/api/print/pending");
-    expect(url.searchParams.get("printerId")).toBe("prn_a");
-    expect(url.searchParams.get("validatesHeld")).toBe("1");
-    expect(url.searchParams.get("validatesHeldAll")).toBe("1");
-    expect(url.searchParams.get("probes")).toBe("1");
-    expect((first.init.headers as Record<string, string>)["X-Agent-Held-Validation"]).toBe("1");
+    expect(first.url).toBe("https://dine.test/api/print/pending?printerId=prn_a");
+    const h = first.init.headers as Record<string, string>;
+    expect(h["X-Agent-Held-Validation"]).toBe("1");
+    expect(h["X-Agent-Probes"]).toBe("1");
+    expect(h["X-Agent-Version"]).toBe("2.16.0");
   });
 });
 
@@ -111,41 +109,63 @@ describe("held receipts and labels are validated before every retry", () => {
 });
 
 describe("printer state and check now, end to end", () => {
-  it("a job-less 200 with probe dials once, sends no bytes, posts probe results; nothing printed", async () => {
+  const statePosts = () => calls().filter((c) => c.url.startsWith("https://dine.test/api/print/agent/printer-state"));
+
+  it.each([204, 200])("X-Print-Probe: 1 on a %s poll dials that printer once, sends no bytes, posts the result", async (status) => {
     const { pollPrinter } = await load();
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ probe: ["prn_a", "prn_usb", "unknown"] }), { status: 200 }));
+    fetchMock.mockResolvedValueOnce(status === 204
+      ? new Response(null, { status: 204, headers: { "X-Print-Probe": "1" } })
+      : new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "X-Print-Probe": "1" } }));
     await pollPrinter("https://dine.test", A as never);
     await settle();
     expect(dep.send).not.toHaveBeenCalled();
     expect(dep.probe).toHaveBeenCalledTimes(1);
     expect(dep.probe).toHaveBeenCalledWith("10.0.0.10", 9100, 2_000);
-    const posts = calls().filter((c) => c.url === "https://dine.test/api/print/agent/printer-state");
-    expect(posts).toHaveLength(2); // one per agent key
-    for (const p of posts) expect(p.init.method).toBe("POST");
-    const a = posts.find((p) => (p.init.headers as Record<string, string>).Authorization === "Bearer key_a")!;
-    expect(a.body.printers).toEqual([expect.objectContaining({ printerId: "prn_a", reachable: true, probe: true, ms: expect.any(Number) })]);
-    const u = posts.find((p) => (p.init.headers as Record<string, string>).Authorization === "Bearer key_u")!;
-    expect(u.body.printers).toEqual([expect.objectContaining({ printerId: "prn_usb", reachable: null, reason: "system printer", probe: true })]);
+    expect(statePosts()).toHaveLength(1);
+    const [post] = statePosts();
+    expect(post.url).toBe("https://dine.test/api/print/agent/printer-state?printerId=prn_a");
+    expect(post.init.method).toBe("POST");
+    expect((post.init.headers as Record<string, string>).Authorization).toBe("Bearer key_a");
+    expect(post.body).toEqual({ reachable: true, at: expect.any(String), probe: true, ms: expect.any(Number) });
+  });
+
+  it("a probe of a USB printer reports reachable null without dialing", async () => {
+    const { pollPrinter } = await load();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204, headers: { "X-Print-Probe": "1" } }));
+    await pollPrinter("https://dine.test", USB as never);
+    await settle();
+    expect(dep.probe).not.toHaveBeenCalled();
+    expect(statePosts()[0].url).toBe("https://dine.test/api/print/agent/printer-state?printerId=prn_usb");
+    expect(statePosts()[0].body).toMatchObject({ reachable: null, reason: "system printer", probe: true });
+  });
+
+  it("no probe header, no dial", async () => {
+    const { pollPrinter } = await load();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await pollPrinter("https://dine.test", A as never);
+    await settle();
+    expect(dep.probe).not.toHaveBeenCalled();
+    expect(statePosts()).toHaveLength(0);
   });
 
   it("state change from a real send is reported once after 5 s; old-server 404 silences it", async () => {
     const { pollPrinter } = await load();
     dep.send.mockRejectedValue(new dep.RetryableSendError("connect ECONNREFUSED 10.0.0.10:9100"));
     fetchMock.mockImplementation(async (url: string) => {
-      if (String(url).endsWith("/printer-state")) return new Response("Not found", { status: 404 });
+      if (String(url).includes("/printer-state")) return new Response("Not found", { status: 404 });
       return ok();
     });
     fetchMock.mockResolvedValueOnce(job("job_s", "receipt"));
     await pollPrinter("https://dine.test", A as never);
-    const statePosts = () => calls().filter((c) => c.url.endsWith("/api/print/agent/printer-state"));
     expect(statePosts()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(statePosts()).toHaveLength(1);
-    expect(statePosts()[0].body.printers[0]).toMatchObject({ printerId: "prn_a", reachable: false, reason: "connect ECONNREFUSED 10.0.0.10:9100" });
-    // Printer flaps for the next 20 minutes: the old server hears nothing more.
+    expect(statePosts()[0].url).toBe("https://dine.test/api/print/agent/printer-state?printerId=prn_a");
+    expect(statePosts()[0].body).toMatchObject({ reachable: false, reason: "connect ECONNREFUSED 10.0.0.10:9100" });
+    // Printer comes back and a probe is asked for: the old server hears nothing more.
     dep.send.mockReset().mockResolvedValue(undefined);
     await vi.advanceTimersByTimeAsync(20 * 60_000);
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ probe: ["prn_a"] }), { status: 200 }));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204, headers: { "X-Print-Probe": "1" } }));
     await pollPrinter("https://dine.test", A as never);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(statePosts()).toHaveLength(1);
